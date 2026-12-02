@@ -34,8 +34,8 @@ flowchart LR
 
 | ID | Requisito | Aceitação |
 |---|---|---|
-| RF01 | Solicitar envio de notificação | Receber origem, canal, destinatário, assunto quando aplicável e mensagem pronta; validar, persistir e publicar para processamento assíncrono; retornar HTTP 202 com ID após aceitação. |
-| RF02 | Consultar notificação | Consultar por ID, retornando status, tentativas, datas e motivo de falha quando aplicável. |
+| RF01 | Solicitar envio de notificação | Receber o pedido completo pela fila de entrada do RabbitMQ. Para clientes HTTP, o gateway retorna 202 com o ID do pedido após confirmação e roteamento. O núcleo consome, valida e persiste a notificação antes de enfileirar o envio. |
+| RF02 | Consultar notificação | Consultar o pedido no gateway por `requestId` e o envio no núcleo por `notificationId`. Retornar estado, datas, tentativas e motivo de falha quando aplicável. |
 
 | Canal | Destinatário | Provedor | Prioridade |
 |---|---|---|---|
@@ -52,7 +52,7 @@ O Telegram exige um bot configurado e um chat acessível ao bot. O conteúdo é 
 | RNF01 | Interoperabilidade | REST e JSON |
 | RNF02 | Extensibilidade | Strategy, Adapter, injeção de dependências |
 | RNF03 | Resiliência | Retry limitado para falhas transitórias e DLQ |
-| RNF04 | Desacoplamento temporal | RabbitMQ, uma fila principal |
+| RNF04 | Desacoplamento temporal | RabbitMQ com filas de entrada e de envio |
 | RNF05 | Rastreabilidade | PostgreSQL, status e tentativas |
 | RNF06 | Confiabilidade | Fila durável, mensagens persistentes, confirmação de publicação, ACK e prevenção básica de duplicações |
 | RNF07 | Portabilidade | Docker Compose |
@@ -61,25 +61,26 @@ O Telegram exige um bot configurado e um chat acessível ao bot. O conteúdo é 
 
 ## 4. Arquitetura-alvo
 
-Uma aplicação Spring Boot contém API, produtor, consumidor e processador compartilhado. PostgreSQL e RabbitMQ são infraestrutura externa. Não separar em múltiplos serviços.
+O mesmo artefato Spring Boot roda em dois processos. O perfil `gateway` recebe pedidos HTTP, publica na fila de entrada e permite consultar por `requestId`. O núcleo consome essa fila, chama `NotificationService.submit` em Java e expõe a consulta de envio por `notificationId`. Produtores AMQP também podem publicar diretamente na fila de entrada.
 
 ```mermaid
 flowchart TD
- A[Sistemas consumidores] -->|HTTP JSON| B[REST API]
- B --> S[Notification Service]
- S -->|Persistir PENDING| DB[(PostgreSQL)]
- S --> P[Publisher]
- P --> Q[notifications.queue]
- Q --> C[Consumer]
- C --> W[NotificationProcessor]
- W --> R[Strategy + Retry]
- R --> E[EmailSender / SMTP]
- R --> T[TelegramSender / API]
- R -. Opcional .-> F[PushSender / FCM]
- W -->|Atualizar status| DB
- C -->|Reject sem requeue| D[Dead Letter Exchange]
- D --> DLQ[notifications.dlq]
- B -->|Consultar ID| DB
+ A[Sistemas consumidores] -->|HTTP| G[Gateway]
+ A -->|AMQP| I[notifications.intake.queue]
+ G -->|Publicar pedido| I
+ G -->|Registrar e consultar requestId| DB[(PostgreSQL)]
+ I --> L[Consumidor de entrada]
+ L -->|Validar pedido| S[NotificationService]
+ S -->|Gravar notificação e vínculo| DB
+ S -->|Publicar notificationId| Q[notifications.queue]
+ I -->|Rejeição| DI[notifications.intake.dlq]
+ Q --> W[NotificationProcessor]
+ Q -->|Rejeição| DE[notifications.dlq]
+ W -->|Atualizar estado| DB
+ W --> R[Strategy e Retry]
+ R --> E[SMTP]
+ R --> T[Telegram]
+ R -. Opcional .-> F[Firebase FCM]
 ```
 
 ### Fluxo de envio
@@ -87,34 +88,41 @@ flowchart TD
 ```mermaid
 sequenceDiagram
  participant A as Aplicação
- participant S as API
+ participant G as Gateway
+ participant I as Fila de entrada
+ participant N as Núcleo
  participant D as PostgreSQL
- participant Q as RabbitMQ
- participant C as Consumer
+ participant Q as Fila de envio
  participant P as Provedor
- A->>S: POST /notifications
- S->>D: Persistir PENDING e confirmar transação
- S->>Q: Publicar ID
- Q-->>S: Confirmação de publicação
- S-->>A: 202 + ID
- Q->>C: Entregar mensagem
- C->>D: Consultar e assumir processamento
- C->>P: Enviar com Retry limitado
- alt Sucesso
- C->>D: SENT
- C->>Q: ACK
+ A->>G: POST /requests com Idempotency-Key
+ G->>D: Registrar requestId
+ G->>I: Publicar pedido completo
+ I-->>G: Confirmação e roteamento
+ G-->>A: HTTP 202 com requestId
+ I->>N: Entregar pedido
+ N->>D: Validar e gravar o vínculo com notificationId
+ N->>Q: Publicar notificationId
+ Q-->>N: Confirmar publicação
+ N->>D: Registrar pedido ACCEPTED
+ N-->>I: ACK
+ Q->>N: Entregar notificationId
+ N->>D: Assumir processamento
+ N->>P: Enviar com Retry limitado
+ alt Aceito pelo provedor
+ N->>D: SENT
+ N-->>Q: ACK
  else Falha definitiva
- C->>D: FAILED
- C->>Q: Reject sem requeue para DLQ
+ N->>D: FAILED
+ N-->>Q: Rejeitar para a DLQ de envio
  end
- A->>S: GET /notifications/id
- S->>D: Consultar
- S-->>A: Status
+ A->>G: GET /requests/{requestId}
+ G->>D: Consultar pedido e envio
+ G-->>A: Status
 ```
 
 ### Mensageria
 
-Uma fila durável `notifications.queue`, uma DLQ `notifications.dlq` e uma dead-letter exchange. Usar a exchange padrão para a fila principal ou uma exchange direta simples, conforme Lucas preferir. Mensagem interna contém somente `notificationId`; canal e conteúdo são recuperados do banco. Publicar depois do commit, verificar confirmação e roteamento antes de retornar 202. Falha conhecida de publicação: registrar FAILED e responder 503. Não fazer requeue infinito nem combinar retries independentes que multipliquem tentativas.
+A fila de entrada `notifications.intake.queue` recebe o `requestId` e o conteúdo completo. A fila de envio `notifications.queue` recebe apenas o `notificationId`. Ambas são duráveis e usam mensagens persistentes. Rejeições da entrada seguem para `notifications.intake.dlq`. Rejeições no envio seguem para `notifications.dlq`. O gateway confirma publicação e roteamento antes de responder 202. O núcleo confirma o pedido de entrada depois de gravar o resultado da etapa e confirmar a publicação do ID de envio. Se precisar repetir essa publicação, reaproveita o ID gravado.
 
 ### Ciclo de vida
 
@@ -122,7 +130,6 @@ Uma fila durável `notifications.queue`, uma DLQ `notifications.dlq` e uma dead-
 stateDiagram-v2
  [*] --> PENDING
  PENDING --> PROCESSING
- PENDING --> FAILED: Falha conhecida de publicação
  PROCESSING --> PROCESSING: Retry transitório
  PROCESSING --> SENT: Provedor aceita
  PROCESSING --> FAILED: Falha definitiva
@@ -130,7 +137,7 @@ stateDiagram-v2
  FAILED --> [*]
 ```
 
-SENT significa aceitação pelo provedor, não leitura ou entrega final. Ignorar notificações já finalizadas e usar atualização condicional para assumir PENDING. Uma interrupção durante PROCESSING pode exigir recuperação manual; não prometer exactly-once. A persistência e a publicação não são atômicas: Transactional Outbox fica fora do escopo.
+`SENT` significa aceitação pelo provedor. O núcleo usa atualização condicional para assumir notificações em `PENDING`. Uma interrupção durante `PROCESSING` pode exigir recuperação manual. PostgreSQL e RabbitMQ confirmam operações de forma independente. Se a publicação de envio ficar inconclusiva após as tentativas, o pedido registra a falha e mantém o vínculo para consultar o estado do envio.
 
 ## 5. Padrões e contribuição acadêmica
 
@@ -166,10 +173,13 @@ A base usa Java 21, Maven, Spring Mail, Spring AMQP e Jackson. O [POM atual](../
 
 ## 7. API e modelagem
 
-| Método | Endpoint | Resultado |
+| Processo | Método e endpoint | Resultado |
 |---|---|---|
-| POST | `/notifications` | 202 + ID e status inicial |
-| GET | `/notifications/{id}` | 200 com detalhes ou 404 |
+| Gateway | `POST /requests` | 202 com `requestId` após confirmação do RabbitMQ |
+| Gateway | `GET /requests/{id}` | 200 com estado do pedido e do envio ou 404 |
+| Núcleo | `GET /notifications/{id}` | 200 com detalhes do envio ou 404 |
+
+O cliente envia um UUID no cabeçalho `Idempotency-Key` e reaproveita a mesma chave se repetir o pedido.
 
 ```json
 {
@@ -183,12 +193,17 @@ A base usa Java 21, Maven, Spring Mail, Spring AMQP e Jackson. O [POM atual](../
 
 ```json
 {
-  "id": "550e8400-e29b-41d4-a716-446655440000",
-  "status": "PENDING"
+  "requestId": "550e8400-e29b-41d4-a716-446655440000",
+  "requestStatus": "QUEUED",
+  "notificationId": null,
+  "deliveryStatus": null,
+  "attempts": null,
+  "errorMessage": null,
+  "createdAt": "2026-12-02T02:00:00Z"
 }
 ```
 
-Para Telegram, usar TELEGRAM e chat ID; assunto opcional. Validar entrada e canal antes de persistir; 400 para entrada inválida e 503 para indisponibilidade conhecida na aceitação. Não retornar erros internos brutos.
+Para Telegram, usar `TELEGRAM` com o ID numérico do chat. O gateway responde 400 para JSON malformado, 409 para chave associada a outro conteúdo e 503 se a publicação ficar sem confirmação. O núcleo registra `REJECTED` se o conteúdo ou o canal falhar na validação após a fila.
 
 ```mermaid
 classDiagram
@@ -221,7 +236,7 @@ classDiagram
  Notification --> Status
 ```
 
-Uma entidade é suficiente. `attempts` conta chamadas efetivas ao provedor. Erros devem ser sanitizados. Não registrar segredos em logs.
+A tabela `notification_requests` vincula o estado do pedido a uma única notificação. `attempts` conta chamadas efetivas ao provedor. As respostas incluem mensagens de erro resumidas.
 
 ## 8. Fora do escopo obrigatório
 
@@ -233,11 +248,11 @@ Kauan publica um primeiro commit ou PR com as assinaturas e o resultado do proce
 
 | Contrato | Kauan | Lucas |
 |---|---|---|
-| `NotificationPublisher.publish(UUID id)` | Persiste e confirma a transação antes de publicar. Trata `NotificationPublicationException` com FAILED e HTTP 503. | Usa `NotificationMessage` para publicar JSON com o campo `notificationId` em formato UUID. Retorna após confirmação e roteamento. Lança a exceção do contrato em falhas conhecidas. |
+| `NotificationPublisher.publish(UUID id)` | Persiste a notificação e o vínculo antes de publicar. O consumidor de entrada reaproveita o mesmo ID em caso de reentrega. | Usa `NotificationMessage` para publicar JSON com o campo `notificationId` em formato UUID. Retorna após confirmação e roteamento. Lança a exceção do contrato em falhas conhecidas. |
 | `NotificationProcessor.process(UUID id)` | Busca a notificação, assume o processamento, executa o sender e persiste o estado. Retorna `ProcessingResult` ou lança `NotificationProcessingException` em falha de infraestrutura. | Adapta o listener para chamar o processador e usa o resultado para decidir ACK ou rejeição. |
 | `NotificationSender` | Adapta o sender SMTP e implementa o sender Telegram. Cada sender declara seu `Channel` e recebe um `NotificationContent` com destinatário, assunto e mensagem. | Valida a integração através do processador e da fila. |
 
-Uma confirmação de publicação inconclusiva deixa a aceitação incerta. A API retorna 503 e mantém o estado registrado para permitir o processamento se o broker tiver aceitado a mensagem. Uma falha conhecida de publicação registra FAILED e também retorna 503.
+Uma confirmação de entrada inconclusiva retorna 503 no gateway e preserva o pedido para nova tentativa com a mesma chave. Na etapa de envio, o consumidor de entrada tenta publicar o mesmo ID e registra falha depois de esgotar as tentativas.
 
 | Resultado do processador | Ação do listener |
 |---|---|
@@ -404,7 +419,7 @@ Verificado com PostgreSQL 17 pelo Compose. O Spring Boot conectou com o listener
 - [x] Preparar a entrega do núcleo e o roteiro de verificação
 - [ ] Registrar a evidência de recebimento no Telegram real (etapa 11)
 
-Os 30 testes passaram com PostgreSQL real. O [roteiro de verificação](../notificator.service/README.md#verify-the-core-api-and-email) usou o perfil local `core-demo` e confirmou EMAIL em SENT com uma tentativa no Mailpit. Com o Telegram simulado, uma falha transitória terminou em SENT após três tentativas e uma rejeição definitiva terminou em FAILED após uma tentativa. O RabbitMQ entra na integração da etapa 17.
+Os 30 testes passaram com PostgreSQL real. O [roteiro de verificação](../notificator.service/README.md#testes) usou o perfil local `core-demo` e confirmou EMAIL em SENT com uma tentativa no Mailpit. Com o Telegram simulado, uma falha transitória terminou em SENT após três tentativas e uma rejeição definitiva terminou em FAILED após uma tentativa. O RabbitMQ entra na integração da etapa 17.
 
 **Responsável:** Kauan  
 **Dependências:** 07, 09, 10, 11, 12  
@@ -552,7 +567,9 @@ A parte individual de Kauan termina na etapa 13, com os dois canais verificados 
 | E-mail válido | 202, depois SENT e envio real |
 | Telegram válido | 202, depois SENT e mensagem no chat |
 | ID inexistente | 404 |
-| Entrada inválida | 400 sem publicar |
+| JSON malformado | 400 sem publicar |
+| Pedido enfileirado com destinatário inválido | REJECTED e mensagem na DLQ de entrada |
+| Núcleo parado | 202 e QUEUED no gateway, com envio após o núcleo voltar |
 | Falha transitória simulada | Retry limitado e sucesso quando recupera |
 | Falha permanente | FAILED, sem retry indevido, mensagem na DLQ |
 | Redelivery de SENT | Não repetir envio |

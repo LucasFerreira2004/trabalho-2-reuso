@@ -1,10 +1,10 @@
 # Serviço de Notificações
 
-Serviço reutilizável para enviar notificações por e-mail e Telegram. Os sistemas clientes solicitam um envio pela API REST e recebem um identificador para acompanhar o status e as tentativas. O RabbitMQ recebe as solicitações para processamento assíncrono e o PostgreSQL guarda o histórico.
+Serviço reutilizável para enviar notificações por e-mail e Telegram. Cada pedido passa primeiro pela fila de entrada do RabbitMQ. O núcleo valida a solicitação, grava a notificação no PostgreSQL e publica o ID na fila de envio. Os clientes HTTP usam um gateway para publicar e consultar pedidos.
 
 ## Estrutura do projeto
 
-O código da aplicação fica em `notificator.service/`. Os pacotes abaixo fazem parte do módulo `notification`.
+O código fica em `notificator.service/`. O mesmo artefato roda em dois processos. O perfil padrão inicia o núcleo e o perfil `gateway` inicia a entrada HTTP. Os pacotes abaixo fazem parte do módulo `notification`.
 
 | Pacote | Responsabilidade |
 | --- | --- |
@@ -34,7 +34,17 @@ docker run -d --rm --name notification-mailpit \
   axllent/mailpit
 ```
 
-Carregue as variáveis e execute a aplicação. Os ajustes de SMTP no comando abaixo direcionam os e-mails da demonstração ao Mailpit.
+Em um terminal, carregue as variáveis a partir da raiz e inicie o gateway na porta `8081`.
+
+```bash
+set -a
+. ./.env
+set +a
+cd notificator.service
+./mvnw spring-boot:run -Dspring-boot.run.profiles=gateway
+```
+
+Em outro terminal, carregue as variáveis a partir da raiz e inicie o núcleo na porta `8080`. Os ajustes abaixo direcionam o SMTP da demonstração ao Mailpit.
 
 ```bash
 set -a
@@ -48,32 +58,33 @@ SMTP_HOST=127.0.0.1 SMTP_PORT=1025 SMTP_USERNAME= SMTP_PASSWORD= \
 
 ## Enviar e consultar uma notificação
 
-Em outro terminal, solicite o envio de um e-mail.
+Gere um UUID para o pedido. Reutilize o mesmo UUID e o mesmo conteúdo se precisar repetir a solicitação.
 
 ```bash
-curl -i http://127.0.0.1:8080/notifications \
+REQUEST_ID=$(python3 -c 'import uuid; print(uuid.uuid4())')
+curl -i http://127.0.0.1:8081/requests \
+  -H "Idempotency-Key: $REQUEST_ID" \
   -H 'Content-Type: application/json' \
   -d '{"source":"biblioteca-demo","channel":"EMAIL","recipient":"leitor@example.com","subject":"Lembrete de devolução","message":"Seu empréstimo vence hoje."}'
 ```
 
-A API retorna HTTP 202 e um `id` após a confirmação do RabbitMQ. Use o ID para consultar o status até chegar a `SENT` ou `FAILED`.
+O gateway retorna HTTP 202 depois que o RabbitMQ confirma a publicação e o roteamento para a fila de entrada. Consulte pelo `requestId` e acompanhe `requestStatus` e `deliveryStatus`.
 
 ```bash
-ID='cole-o-id-aqui'
-curl -i "http://127.0.0.1:8080/notifications/$ID"
+curl -i "http://127.0.0.1:8081/requests/$REQUEST_ID"
 ```
 
-Confira o e-mail recebido ou explore os endpoints interativamente. [Caixa de entrada do Mailpit](http://127.0.0.1:8025) · [Swagger UI](http://127.0.0.1:8080/swagger-ui/index.html) · [OpenAPI JSON](http://127.0.0.1:8080/v3/api-docs)
+Quando a resposta tiver um `notificationId`, o núcleo também permite consultar o envio em `GET /notifications/{id}` na porta `8080`. [Caixa de entrada do Mailpit](http://127.0.0.1:8025) · [Swagger do gateway](http://127.0.0.1:8081/swagger-ui/index.html) · [Swagger do núcleo](http://127.0.0.1:8080/swagger-ui/index.html)
 
 ### Demonstrar reuso
 
-Na raiz do projeto, execute os dois consumidores com o servidor em execução. O primeiro usa Python 3 e o segundo usa Node.js 18 ou posterior. Cada um envia seu próprio conteúdo, mostra o ID retornado e consulta o status na mesma API.
+Na raiz do projeto, execute os dois exemplos com o gateway e o núcleo em execução. O primeiro usa Python 3 e o segundo usa Node.js 18 ou posterior. Cada um envia seu conteúdo e consulta o pedido no mesmo gateway.
 
 ```bash
 python3 examples/agendamento.py paciente@example.com 'quinta-feira às 14h'
 node examples/biblioteca.mjs leitor@example.com 'Dom Casmurro' 'amanhã às 18h'
 ```
 
-Os exemplos usam `http://127.0.0.1:8080` por padrão. Para outra instância, defina `NOTIFICATION_API_URL`.
+Os exemplos usam `http://127.0.0.1:8081` por padrão. Para outra instância, defina `NOTIFICATION_API_URL`. Para repetir o mesmo pedido, forneça o UUID impresso pelo script em `NOTIFICATION_REQUEST_ID` e mantenha os mesmos argumentos.
 
-O guia técnico detalha o envio pelo Telegram, as variáveis de configuração, a inspeção da DLQ e a suíte de integração. [Guia técnico do módulo](notificator.service/README.md)
+O guia técnico detalha a publicação direta no RabbitMQ, o envio pelo Telegram, a inspeção das DLQs e os testes de integração. [Guia técnico do módulo](notificator.service/README.md)
