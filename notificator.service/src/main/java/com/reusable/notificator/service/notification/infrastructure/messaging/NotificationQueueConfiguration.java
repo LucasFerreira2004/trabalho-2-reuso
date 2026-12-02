@@ -1,6 +1,8 @@
 package com.reusable.notificator.service.notification.infrastructure.messaging;
 
+import org.springframework.amqp.core.BindingBuilder;
 import org.springframework.amqp.core.Declarables;
+import org.springframework.amqp.core.DirectExchange;
 import org.springframework.amqp.core.Queue;
 import org.springframework.amqp.core.QueueBuilder;
 import org.springframework.amqp.support.converter.JacksonJsonMessageConverter;
@@ -17,14 +19,18 @@ import tools.jackson.databind.type.LogicalType;
 class NotificationQueueConfiguration {
 
 	@Bean
-	Declarables notificationQueues(@Value("${notification.queue}") String queueName) {
-		Queue failedQueue = QueueBuilder.durable(queueName + ".failed").build();
+	Declarables notificationQueues(@Value("${notification.queue}") String queueName,
+			@Value("${notification.dead-letter-exchange}") String deadLetterExchangeName,
+			@Value("${notification.dead-letter-queue}") String deadLetterQueueName) {
+		var deadLetterExchange = new DirectExchange(deadLetterExchangeName);
+		Queue failedQueue = QueueBuilder.durable(deadLetterQueueName).build();
 		Queue notificationQueue = QueueBuilder.durable(queueName)
-				.deadLetterExchange("")
+				.deadLetterExchange(deadLetterExchange.getName())
 				.deadLetterRoutingKey(failedQueue.getName())
 				.build();
 
-		return new Declarables(failedQueue, notificationQueue);
+		return new Declarables(deadLetterExchange, failedQueue,
+				BindingBuilder.bind(failedQueue).to(deadLetterExchange).with(failedQueue.getName()), notificationQueue);
 	}
 
 	@Bean

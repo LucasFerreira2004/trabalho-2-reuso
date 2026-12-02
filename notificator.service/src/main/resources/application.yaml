@@ -19,6 +19,10 @@ spring:
       enum:
         fail-on-numbers-for-enums: true
   rabbitmq:
+    host: ${RABBITMQ_HOST:127.0.0.1}
+    port: ${RABBITMQ_PORT:5672}
+    username: ${RABBITMQ_USER:notifications}
+    password: ${RABBITMQ_PASSWORD:change-me-local}
     listener:
       simple:
         default-requeue-rejected: false
@@ -36,7 +40,9 @@ spring:
       mail.smtp.writetimeout: 5000
 
 notification:
-  queue: ${NOTIFICATION_QUEUE:notifications.email}
+  queue: ${NOTIFICATION_QUEUE:notifications.queue}
+  dead-letter-exchange: ${NOTIFICATION_DEAD_LETTER_EXCHANGE:notifications.dlx}
+  dead-letter-queue: ${NOTIFICATION_DEAD_LETTER_QUEUE:notifications.dlq}
   from: ${NOTIFICATION_FROM:notifications@example.com}
   telegram:
     bot-token: ${TELEGRAM_BOT_TOKEN:}
