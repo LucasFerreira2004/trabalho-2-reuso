@@ -45,11 +45,10 @@ NOTIFICATION_FROM=notifications@example.com
 
 ## 2. Subir o microserviço
 
-Na pasta `notificator.service`, copie o bloco abaixo. Se estiver usando o Mailpit, retire o `#` da linha que sobe esse container.
+Na pasta `notificator.service`, copie o bloco abaixo. Se estiver usando o Mailpit, rode `docker compose up -d mailpit` antes.
 
 ```bash
 docker compose up -d --wait postgres rabbitmq
-# docker compose up -d mailpit
 docker compose up -d --build --no-deps notificator
 docker compose ps
 ```
@@ -88,26 +87,30 @@ Clique em **Send**. A resposta `{"routed":true}` confirma que o RabbitMQ encamin
 
 Para demonstrar reuso, envie outro pedido com um UUID novo, `source` igual a `agendamento-demo` e uma mensagem de confirmação de consulta. Os dois pedidos usam a mesma fila e o mesmo serviço.
 
-## 4. Testar a resiliência com retry
+## 4. Demonstrar o retry no RabbitMQ
 
-O teste de integração usa os containers reais de PostgreSQL e RabbitMQ. O Maven inicia uma instância da aplicação para o teste e simula um provedor Telegram que sempre retorna uma falha temporária.
+Retry é uma nova tentativa automática após uma falha temporária. Nesta demonstração, o microserviço vai tentar enviar um e-mail com o servidor SMTP indisponível. Faça este passo depois de demonstrar o envio normal, com PostgreSQL e RabbitMQ ligados.
 
-Com PostgreSQL e RabbitMQ ligados, rode este bloco na pasta `notificator.service`. Ele carrega as configurações de conexão do `.env` e executa apenas o teste de retry.
+Na pasta `notificator.service`, rode o bloco. Ele para o serviço normal e inicia um container temporário com a imagem já compilada. O endereço SMTP configurado para esse container vale só durante a demonstração.
 
 ```bash
-(
-  set -a
-  source ./.env
-  set +a
-  RUN_RABBITMQ_TESTS=true ./mvnw \
-    '-Dtest=RabbitNotificationFlowTests#retriesTemporaryFailuresThroughAllQueuesBeforeDeadLettering' \
-    test
-)
+docker compose stop notificator
+docker compose run --rm -d --no-deps --name notificator-retry-demo \
+  -e SMTP_HOST=127.0.0.1 -e SMTP_PORT=1025 notificator
 ```
 
-Quando há uma falha temporária, o microserviço grava `RETRY_WAIT` e o contador no PostgreSQL, depois publica na fila de retry. A mensagem espera nessa fila pelo tempo configurado. Quando o prazo vence, o RabbitMQ a devolve para a fila de envio. O teste usa **100 ms** em cada fila para reproduzir as três esperas, que na configuração padrão são de **15 minutos**, **1 hora** e **4 horas**.
+1. Envie outro pedido de e-mail pelo Postman ou Insomnia, com um `requestId` novo e seu próprio endereço em `recipient`.
+2. No RabbitMQ, clique em **Queues and Streams → `notifications.retry.15m.queue`**. Abra **Overview** e acompanhe **Ready**. Depois de alguns segundos, o contador deve aumentar em **1**, indicando que o pedido está esperando na fila. [Primeira fila de retry](http://localhost:15672/#/queues/%2F/notifications.retry.15m.queue)
+3. Explique que o microserviço registrou `RETRY_WAIT` no PostgreSQL. Após **15 minutos**, o RabbitMQ devolve o pedido para `notifications.queue`, a fila de envio. Se a nova tentativa também falhar temporariamente, o serviço encaminha o pedido à fila de **1 hora**. A próxima espera é de **4 horas**. Se todas as tentativas falharem, a mensagem vai para `notifications.dlq`, a fila de falhas.
 
-O teste verifica que o envio termina em `FAILED`, com três retries e 12 chamadas ao provedor, e que a mensagem chega à **DLQ**, a fila de falhas. São quatro rodadas de até três chamadas, contando a rodada inicial. O log `Delivery failed for notification` mostra a falha provocada pelo teste. O resultado esperado do Maven é `Tests run: 1, Failures: 0, Errors: 0, Skipped: 0` e `BUILD SUCCESS`. [Código do teste de retry](notificator.service/src/test/java/com/reusable/notificator/service/notification/infrastructure/messaging/RabbitNotificationFlowTests.java#L198)
+Depois da demonstração, volte à configuração normal.
+
+```bash
+docker stop notificator-retry-demo
+docker compose start notificator
+```
+
+O pedido de teste continua na fila de retry. Quando o prazo acabar, o serviço poderá enviá-lo pelo SMTP configurado no `.env`.
 
 ## 5. Parar o ambiente
 

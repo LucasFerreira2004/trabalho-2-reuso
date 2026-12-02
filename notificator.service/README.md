@@ -1,6 +1,6 @@
 # Guia técnico do serviço de notificações
 
-O [roteiro no README principal](../README.md) mostra como configurar Gmail ou Mailpit, subir o Compose, enviar pelo Postman ou Insomnia e executar o teste de retry. Na inicialização, o Flyway aplica as migrações e o Hibernate valida o esquema.
+O [roteiro no README principal](../README.md) mostra como configurar Gmail ou Mailpit, subir o Compose, enviar pelo Postman ou Insomnia e demonstrar o retry no painel do RabbitMQ. Na inicialização, o Flyway aplica as migrações e o Hibernate valida o esquema.
 
 Os sistemas consumidores publicam pedidos via AMQP na fila de entrada. Para testes manuais, um cliente HTTP pode publicar pela API de gerenciamento do RabbitMQ. O serviço consome a fila de entrada, valida e persiste o pedido, e publica o ID persistido na fila de entrega.
 
