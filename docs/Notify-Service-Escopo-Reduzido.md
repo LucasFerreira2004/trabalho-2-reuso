@@ -237,15 +237,15 @@ Kauan publica um primeiro commit ou PR com as assinaturas e o resultado do proce
 | `NotificationProcessor.process(UUID id)` | Busca a notificação, assume o processamento, executa o sender e persiste o estado. Retorna `ProcessingResult` ou lança `NotificationProcessingException` em falha de infraestrutura. | Adapta o listener para chamar o processador e usa o resultado para decidir ACK ou rejeição. |
 | `NotificationSender` | Adapta o sender SMTP e implementa o sender Telegram. Cada sender declara seu `Channel` e recebe um `NotificationContent` com destinatário, assunto e mensagem. | Valida a integração através do processador e da fila. |
 
-Uma confirmação de publicação inconclusiva deixa a aceitação incerta. A exceção de publicação acima representa uma falha conhecida.
+Uma confirmação de publicação inconclusiva deixa a aceitação incerta. A API retorna 503 e mantém o estado registrado para permitir o processamento se o broker tiver aceitado a mensagem. Uma falha conhecida de publicação registra FAILED e também retorna 503.
 
 | Resultado do processador | Ação do listener |
 |---|---|
 | `SENT`, `ALREADY_FINALIZED` | Confirmar a entrega. |
 | `FAILED` | Rejeitar sem requeue e encaminhar à DLQ. |
-| `ALREADY_PROCESSING` | Proposta para alinhar com Lucas. Confirmar a entrega repetida sem assumir o processamento. |
-| `NOT_FOUND` | Proposta para alinhar com Lucas. Rejeitar sem requeue e encaminhar à DLQ para inspeção. |
-| `NotificationProcessingException` | Alinhar com Lucas a política de infraestrutura. A proposta inicial é encaminhar à DLQ sem requeue. |
+| `ALREADY_PROCESSING` | Confirmar a entrega repetida sem assumir o processamento. |
+| `NOT_FOUND` | Rejeitar sem requeue e encaminhar à DLQ para inspeção. |
+| `NotificationProcessingException` | Rejeitar sem requeue e encaminhar à DLQ para inspeção. |
 
 A recuperação de PROCESSING após interrupção fica documentada como limitação. Kauan valida API e processador com publisher mockado e PostgreSQL. Lucas valida o listener com processador mockado e verifica ACK e DLQ com o broker real.
 
@@ -416,7 +416,7 @@ Os 30 testes passaram com PostgreSQL real. O [roteiro de verificação](../notif
 ### Etapa 14 — Completar a configuração do RabbitMQ
 
 - [x] Adicionar Spring AMQP e configuração inicial de filas (Lucas, `7c83d0d`)
-- [ ] Subir o broker pelo Compose e verificar as filas
+- [x] Subir o broker pelo Compose e verificar as filas
 
 **Responsável:** Lucas  
 **Dependências:** Compose inicial da etapa 04 para acrescentar o serviço.  
@@ -427,7 +427,7 @@ Os 30 testes passaram com PostgreSQL real. O [roteiro de verificação](../notif
 
 ### Etapa 15 — Implementar publisher
 
-- [ ] Implementar publisher
+- [x] Implementar publisher
 
 **Responsável:** Lucas  
 **Dependências:** 03 para implementar. 14 para validar com o broker.  
@@ -439,7 +439,7 @@ Os 30 testes passaram com PostgreSQL real. O [roteiro de verificação](../notif
 ### Etapa 16 — Adaptar listener e DLQ
 
 - [x] Adicionar listener de e-mail e fila de falhas do fluxo original (Lucas, `7c83d0d`)
-- [ ] Integrar o listener por ID ao processador e verificar ACK e DLQ
+- [x] Integrar o listener por ID ao processador e verificar ACK e DLQ
 
 **Responsável:** Lucas  
 **Dependências:** 03 para implementar. 14 para validar com o broker.  
@@ -450,7 +450,8 @@ Os 30 testes passaram com PostgreSQL real. O [roteiro de verificação](../notif
 
 ### Etapa 17 — Integrar trilhas
 
-- [ ] Integrar trilhas
+- [x] Validar API, PostgreSQL, RabbitMQ e listener com SMTP local e um simulador HTTP do Telegram
+- [ ] Confirmar o recebimento em um chat real do Telegram com um bot configurado
 
 **Responsável:** Ambos (Lucas lidera mensageria)  
 **Dependências:** 13, 15, 16  
