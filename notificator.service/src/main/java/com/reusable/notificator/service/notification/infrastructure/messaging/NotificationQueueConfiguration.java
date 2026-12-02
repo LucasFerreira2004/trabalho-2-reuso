@@ -1,5 +1,7 @@
 package com.reusable.notificator.service.notification.infrastructure.messaging;
 
+import java.time.Duration;
+
 import org.springframework.amqp.core.BindingBuilder;
 import org.springframework.amqp.core.Declarables;
 import org.springframework.amqp.core.DirectExchange;
@@ -13,7 +15,6 @@ import org.springframework.amqp.support.converter.MessageConverter;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.context.annotation.Profile;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -21,11 +22,31 @@ import tools.jackson.databind.json.JsonMapper;
 class NotificationQueueConfiguration {
 
 	@Bean
-	@Profile("!core-demo & !gateway")
 	Declarables notificationQueues(@Value("${notification.queue}") String queueName,
 			@Value("${notification.dead-letter-exchange}") String deadLetterExchangeName,
-			@Value("${notification.dead-letter-queue}") String deadLetterQueueName) {
-		return deadLetteredQueue(queueName, deadLetterExchangeName, deadLetterQueueName);
+			@Value("${notification.dead-letter-queue}") String deadLetterQueueName,
+			@Value("${notification.retry.return-exchange}") String retryReturnExchangeName,
+			@Value("${notification.retry.queues.first.name}") String firstRetryQueueName,
+			@Value("${notification.retry.queues.first.duration}") Duration firstRetryDuration,
+			@Value("${notification.retry.queues.second.name}") String secondRetryQueueName,
+			@Value("${notification.retry.queues.second.duration}") Duration secondRetryDuration,
+			@Value("${notification.retry.queues.third.name}") String thirdRetryQueueName,
+			@Value("${notification.retry.queues.third.duration}") Duration thirdRetryDuration) {
+		var deadLetterExchange = new DirectExchange(deadLetterExchangeName);
+		Queue failedQueue = QueueBuilder.durable(deadLetterQueueName).build();
+		Queue notificationQueue = QueueBuilder.durable(queueName)
+				.deadLetterExchange(deadLetterExchange.getName())
+				.deadLetterRoutingKey(failedQueue.getName())
+				.build();
+		var retryReturnExchange = new DirectExchange(retryReturnExchangeName);
+		var firstRetryQueue = retryQueue(firstRetryQueueName, firstRetryDuration, retryReturnExchangeName, queueName);
+		var secondRetryQueue = retryQueue(secondRetryQueueName, secondRetryDuration, retryReturnExchangeName, queueName);
+		var thirdRetryQueue = retryQueue(thirdRetryQueueName, thirdRetryDuration, retryReturnExchangeName, queueName);
+
+		return new Declarables(deadLetterExchange, failedQueue,
+				BindingBuilder.bind(failedQueue).to(deadLetterExchange).with(failedQueue.getName()), notificationQueue,
+				retryReturnExchange, BindingBuilder.bind(notificationQueue).to(retryReturnExchange).with(queueName),
+				firstRetryQueue, secondRetryQueue, thirdRetryQueue);
 	}
 
 	@Bean
@@ -47,12 +68,28 @@ class NotificationQueueConfiguration {
 				BindingBuilder.bind(failedQueue).to(deadLetterExchange).with(failedQueue.getName()), notificationQueue);
 	}
 
+	private Queue retryQueue(String queueName, Duration delay, String returnExchangeName, String returnRoutingKey) {
+		long delayMillis = delay.toMillis();
+		if (delayMillis <= 0 || delayMillis > Integer.MAX_VALUE) {
+			throw new IllegalArgumentException("Retry queue delay must be between 1 ms and 2,147,483,647 ms.");
+		}
+		return QueueBuilder.durable(queueName)
+				.withArgument("x-message-ttl", (int) delayMillis)
+				.deadLetterExchange(returnExchangeName)
+				.deadLetterRoutingKey(returnRoutingKey)
+				.build();
+	}
+
 	@Bean
-	JacksonJsonMessageConverter notificationMessageConverter() {
-		JsonMapper mapper = JsonMapper.builder()
+	JsonMapper notificationJsonMapper() {
+		return JsonMapper.builder()
 				.enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
 				.build();
-		return new JacksonJsonMessageConverter(mapper);
+	}
+
+	@Bean
+	JacksonJsonMessageConverter notificationMessageConverter(JsonMapper notificationJsonMapper) {
+		return new JacksonJsonMessageConverter(notificationJsonMapper);
 	}
 
 	@Bean(defaultCandidate = false)

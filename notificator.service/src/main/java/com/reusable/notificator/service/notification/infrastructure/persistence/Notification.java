@@ -46,6 +46,9 @@ public class Notification {
 	@Column(nullable = false)
 	private int attempts;
 
+	@Column(nullable = false)
+	private int retryCount;
+
 	private String errorMessage;
 
 	@Column(nullable = false)
@@ -84,6 +87,10 @@ public class Notification {
 
 	public int getAttempts() {
 		return attempts;
+	}
+
+	public int getRetryCount() {
+		return retryCount;
 	}
 
 	public String getErrorMessage() {

@@ -1,9 +1,8 @@
-server:
-  address: 127.0.0.1
-
 spring:
   application:
     name: notificator.service
+  main:
+    web-application-type: none
   datasource:
     url: jdbc:postgresql://${POSTGRES_HOST:127.0.0.1}:${POSTGRES_PORT:5432}/${POSTGRES_DB:notifications}
     username: ${POSTGRES_USER:notifications}
@@ -52,6 +51,18 @@ notification:
   queue: ${NOTIFICATION_QUEUE:notifications.queue}
   dead-letter-exchange: ${NOTIFICATION_DEAD_LETTER_EXCHANGE:notifications.dlx}
   dead-letter-queue: ${NOTIFICATION_DEAD_LETTER_QUEUE:notifications.dlq}
+  retry:
+    return-exchange: ${NOTIFICATION_RETRY_RETURN_EXCHANGE:notifications.retry.return}
+    queues:
+      first:
+        name: ${NOTIFICATION_RETRY_FIRST_QUEUE:notifications.retry.15m.queue}
+        duration: ${NOTIFICATION_RETRY_FIRST_DURATION:PT15M}
+      second:
+        name: ${NOTIFICATION_RETRY_SECOND_QUEUE:notifications.retry.1h.queue}
+        duration: ${NOTIFICATION_RETRY_SECOND_DURATION:PT1H}
+      third:
+        name: ${NOTIFICATION_RETRY_THIRD_QUEUE:notifications.retry.4h.queue}
+        duration: ${NOTIFICATION_RETRY_THIRD_DURATION:PT4H}
   publish-confirm-timeout-ms: ${NOTIFICATION_PUBLISH_CONFIRM_TIMEOUT_MS:5000}
   from: ${NOTIFICATION_FROM:notifications@example.com}
   telegram:
