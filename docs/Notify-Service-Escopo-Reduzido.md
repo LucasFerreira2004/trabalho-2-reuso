@@ -16,8 +16,8 @@ Em **26/11**, a meta de Kauan é concluir e disponibilizar o núcleo com API, pe
 |---|---|
 | Lucas criou a aplicação Java 21 com Spring Boot e Maven no commit `d6319cb`. | Adicionar as dependências do núcleo e verificar a execução pelo Maven Wrapper. |
 | Lucas implementou o envio por Spring Mail, com validação do e-mail e configuração de SMTP, no commit `7c83d0d`. | Kauan adapta o sender existente à estratégia EMAIL e valida o envio com SMTP de teste. |
-| O mesmo commit adicionou Spring AMQP, o listener, duas filas duráveis e a rejeição sem requeue por padrão. Hoje o listener recebe o e-mail completo em `notifications.email` e chama o sender diretamente. | Lucas reaproveita a configuração, adapta o listener ao fluxo por ID, implementa o publisher e verifica ACK e DLQ no broker. |
-| O [README atual](../notificator.service/README.md) documenta o envio direto via RabbitMQ com Mailpit. | Lucas atualiza o README para a API após a integração. |
+| O mesmo commit adicionou Spring AMQP, o listener, duas filas duráveis e a rejeição sem requeue por padrão. O listener inicial recebia o e-mail completo em `notifications.email` e chamava o sender diretamente. | Lucas reaproveita a configuração, adapta o listener ao fluxo por ID, implementa o publisher e verifica ACK e DLQ no broker. |
+| O README inicial documentava o envio direto via RabbitMQ com Mailpit. | Lucas atualiza o README para a API após a integração. |
 
 Os seis casos existentes passaram em execução direta pelo JUnit com SMTP mockado. Na verificação local, o Surefire bloqueou a execução usual pelo Maven e o acesso ao Docker impediu o teste com broker real.
 
@@ -475,7 +475,7 @@ Os dois scripts receberam HTTP 202, consultaram `SENT` e tiveram seus e-mails co
 
 ### Etapa 19 — Finalizar README
 
-- [ ] Finalizar README
+- [x] Documentar execução, configuração, API, exemplos e limitações no [README](../README.md) e no [guia do módulo](../notificator.service/README.md)
 
 **Responsável:** Lucas (Kauan revisa)  
 **Dependências:** 17, 18  
