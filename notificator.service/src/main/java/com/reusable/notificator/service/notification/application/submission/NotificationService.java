@@ -7,53 +7,61 @@ import java.util.stream.Collectors;
 import com.reusable.notificator.service.notification.application.channel.NotificationSenderRegistry;
 import com.reusable.notificator.service.notification.infrastructure.persistence.Notification;
 import com.reusable.notificator.service.notification.infrastructure.persistence.NotificationRepository;
+import com.reusable.notificator.service.notification.infrastructure.persistence.NotificationRequestStore;
 import com.reusable.notificator.service.notification.model.Channel;
-import com.reusable.notificator.service.notification.model.Status;
 import jakarta.mail.internet.AddressException;
 import jakarta.mail.internet.InternetAddress;
 import jakarta.validation.Validator;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
+@Profile("!gateway")
 public class NotificationService {
 
 	private final NotificationRepository repository;
+	private final NotificationRequestStore requests;
 	private final ObjectProvider<NotificationPublisher> publishers;
 	private final Validator validator;
 	private final NotificationSenderRegistry registry;
 
-	NotificationService(NotificationRepository repository, ObjectProvider<NotificationPublisher> publishers,
-			Validator validator, NotificationSenderRegistry registry) {
+	NotificationService(NotificationRepository repository, NotificationRequestStore requests,
+			ObjectProvider<NotificationPublisher> publishers, Validator validator, NotificationSenderRegistry registry) {
 		this.repository = repository;
+		this.requests = requests;
 		this.publishers = publishers;
 		this.validator = validator;
 		this.registry = registry;
 	}
 
 	@Transactional(propagation = Propagation.NOT_SUPPORTED)
-	public Acceptance submit(SubmitNotificationRequest request) {
+	public void submit(UUID requestId, SubmitNotificationRequest request) {
+		requests.register(requestId, request);
+		requests.markQueued(requestId);
+		var id = requests.prepareNotification(requestId, () -> createNotification(request));
+		if (id.isEmpty()) {
+			return;
+		}
+		var publisher = publishers.getIfAvailable();
+		if (publisher == null) {
+			throw new NotificationPublicationException("Notification publisher is unavailable.");
+		}
+		// If confirmation is lost, the intake consumer can retry using this same committed ID.
+		publisher.publish(id.get());
+		requests.markAccepted(requestId);
+	}
+
+	private Notification createNotification(SubmitNotificationRequest request) {
 		validate(request);
 		var sender = registry.find(request.channel())
 				.orElseThrow(() -> new InvalidRequest("This channel has no registered sender."));
 		if (!sender.isAvailable()) {
 			throw new ChannelUnavailable(request.channel());
 		}
-		// The repository commits the insert before the publisher can see the ID.
-		var id = repository.save(new Notification(request.source(), request.channel(), request.content())).getId();
-		try {
-			var publisher = publishers.getIfAvailable();
-			if (publisher == null) {
-				throw new NotificationPublicationException("Notification publisher is unavailable.");
-			}
-			publisher.publish(id);
-		} catch (NotificationPublicationException failure) {
-			repository.failPublication(id, "Notification could not be queued.");
-			throw failure;
-		}
-		return new Acceptance(id, Status.PENDING);
+		return new Notification(request.source(), request.channel(), request.content());
 	}
 
 	public Optional<Notification> find(UUID id) {
@@ -98,9 +106,6 @@ public class NotificationService {
 			// Use the same public error for all invalid chat IDs.
 		}
 		throw new InvalidRequest("TELEGRAM requires a nonzero numeric chat ID.");
-	}
-
-	public record Acceptance(UUID id, Status status) {
 	}
 
 	public static final class InvalidRequest extends RuntimeException {

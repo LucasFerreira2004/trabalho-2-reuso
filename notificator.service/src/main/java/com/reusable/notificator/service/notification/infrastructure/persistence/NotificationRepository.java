@@ -31,12 +31,4 @@ public interface NotificationRepository extends JpaRepository<Notification, UUID
 			where n.id = :id and n.status = PROCESSING
 			""")
 	int finish(UUID id, Status status, String errorMessage, Instant sentAt);
-
-	@Modifying
-	@Transactional
-	@Query("""
-			update Notification n set n.status = FAILED, n.errorMessage = :errorMessage
-			where n.id = :id and n.status = PENDING
-			""")
-	int failPublication(UUID id, String errorMessage);
 }
