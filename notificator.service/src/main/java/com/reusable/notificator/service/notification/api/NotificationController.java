@@ -4,6 +4,7 @@ import java.time.Instant;
 import java.util.UUID;
 
 import com.reusable.notificator.service.notification.application.submission.NotificationPublicationException;
+import com.reusable.notificator.service.notification.application.submission.NotificationPublicationUnconfirmedException;
 import com.reusable.notificator.service.notification.application.submission.NotificationService;
 import com.reusable.notificator.service.notification.application.submission.SubmitNotificationRequest;
 import com.reusable.notificator.service.notification.infrastructure.persistence.Notification;
@@ -67,6 +68,11 @@ class NotificationController {
 	@ExceptionHandler(NotificationPublicationException.class)
 	ProblemDetail publicationFailure() {
 		return ProblemDetail.forStatusAndDetail(HttpStatus.SERVICE_UNAVAILABLE, "Notification could not be queued.");
+	}
+
+	@ExceptionHandler(NotificationPublicationUnconfirmedException.class)
+	ProblemDetail publicationUnconfirmed() {
+		return ProblemDetail.forStatusAndDetail(HttpStatus.SERVICE_UNAVAILABLE, "Notification queuing could not be confirmed.");
 	}
 
 	@ExceptionHandler(NotificationService.ChannelUnavailable.class)

@@ -9,6 +9,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
 import com.reusable.notificator.service.notification.application.submission.NotificationPublicationException;
+import com.reusable.notificator.service.notification.application.submission.NotificationPublicationUnconfirmedException;
 import com.reusable.notificator.service.notification.application.submission.NotificationPublisher;
 import com.reusable.notificator.service.notification.infrastructure.persistence.NotificationRepository;
 import com.reusable.notificator.service.notification.model.Status;
@@ -94,6 +95,19 @@ class NotificationControllerTests {
 		assertThat(response.statusCode()).isEqualTo(503);
 		assertThat(response.body()).doesNotContain("Internal publisher detail");
 		assertThat(repository.findById(createdIds.element()).orElseThrow().getStatus()).isEqualTo(Status.FAILED);
+	}
+
+	@Test
+	void leavesUnconfirmedPublicationPending() throws Exception {
+		doAnswer(call -> {
+			createdIds.add(call.getArgument(0));
+			throw new NotificationPublicationUnconfirmedException("Internal confirm detail", null);
+		}).when(publisher).publish(any());
+
+		var response = post(EMAIL_REQUEST);
+		assertThat(response.statusCode()).isEqualTo(503);
+		assertThat(response.body()).doesNotContain("Internal confirm detail");
+		assertThat(repository.findById(createdIds.element()).orElseThrow().getStatus()).isEqualTo(Status.PENDING);
 	}
 
 	@Test
