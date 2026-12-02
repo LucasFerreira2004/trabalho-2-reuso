@@ -3,7 +3,7 @@
 O serviço envia notificações por e-mail e Telegram. O RabbitMQ recebe os pedidos numa fila, e o microserviço os processa de forma assíncrona. O PostgreSQL guarda a notificação, seu estado e o número de tentativas. Para a demonstração, o Postman ou o Insomnia envia uma requisição HTTP à API de gerenciamento do RabbitMQ.
 
 ```text
-Postman ou Insomnia → RabbitMQ → microserviço → SMTP ou Telegram
+Cliente → RabbitMQ → microserviço → SMTP ou Telegram
                                       ↕
                                   PostgreSQL
 ```
