@@ -26,7 +26,7 @@ class RabbitNotificationPublisherTests {
 	private static final String QUEUE = "notifications.queue";
 	private final UUID id = UUID.randomUUID();
 	private final RabbitTemplate template = mock(RabbitTemplate.class);
-	private final RabbitNotificationPublisher publisher = new RabbitNotificationPublisher(template, QUEUE, 20);
+	private final RabbitNotificationPublisher publisher = new RabbitNotificationPublisher(new ConfirmedRabbitPublisher(template, 20), QUEUE);
 
 	@Test
 	void publishesTheIdAsAPersistentJsonMessage() {

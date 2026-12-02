@@ -149,7 +149,7 @@ class RabbitNotificationFlowTests {
 
 	@Test
 	void rejectsPublicationWithoutARoute() {
-		var unroutable = new RabbitNotificationPublisher(rabbit, QUEUE + ".absent", 5000);
+		var unroutable = new RabbitNotificationPublisher(new ConfirmedRabbitPublisher(rabbit, 5000), QUEUE + ".absent");
 
 		assertThatThrownBy(() -> unroutable.publish(UUID.randomUUID()))
 				.isInstanceOf(NotificationPublicationException.class)
