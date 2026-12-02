@@ -462,7 +462,7 @@ Os 30 testes passaram com PostgreSQL real. O [roteiro de verificação](../notif
 
 ### Etapa 18 — Demonstrar reuso
 
-- [ ] Demonstrar reuso
+- [x] Demonstrar reuso com [agendamento em Python](../examples/agendamento.py) e [biblioteca em JavaScript](../examples/biblioteca.mjs)
 
 **Responsável:** Ambos  
 **Dependências:** API definida na seção 7 para preparar os exemplos. Etapa 17 para validar a demonstração.  
@@ -470,6 +470,8 @@ Os 30 testes passaram com PostgreSQL real. O [roteiro de verificação](../notif
 **Critério de conclusão:** Ambos usam a mesma API e consultam status; sem alterar serviço.  
 **Contribuição:** Reuso entre domínios e interoperabilidade.  
 **Commit sugerido:** `docs: add reusable service examples`
+
+Os dois scripts receberam HTTP 202, consultaram `SENT` e tiveram seus e-mails confirmados no Mailpit.
 
 ### Etapa 19 — Finalizar README
 
