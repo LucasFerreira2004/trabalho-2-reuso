@@ -52,7 +52,7 @@ class NotificationProcessorTests {
 		prepareClaim();
 		when(repository.finish(eq(id), eq(Status.SENT), isNull(), any(Instant.class))).thenReturn(1);
 
-		assertThat(processor.process(id)).isEqualTo(ProcessingResult.SENT);
+		assertThat(processor.process(id, 0).result()).isEqualTo(ProcessingResult.SENT);
 		verify(repository).recordAttempt(id);
 		verify(sender).send(content);
 	}
@@ -63,7 +63,7 @@ class NotificationProcessorTests {
 		doThrow(new NotificationDeliveryException("SMTP rejected the email.", false)).when(sender).send(content);
 		when(repository.finish(id, Status.FAILED, "SMTP rejected the email.", null)).thenReturn(1);
 
-		assertThat(processor.process(id)).isEqualTo(ProcessingResult.FAILED);
+		assertThat(processor.process(id, 0).result()).isEqualTo(ProcessingResult.FAILED);
 		verify(repository).recordAttempt(id);
 		verify(sender).send(content);
 	}
@@ -76,7 +76,7 @@ class NotificationProcessorTests {
 				.doNothing().when(sender).send(content);
 		when(repository.finish(eq(id), eq(Status.SENT), isNull(), any(Instant.class))).thenReturn(1);
 
-		assertThat(processor.process(id)).isEqualTo(ProcessingResult.SENT);
+		assertThat(processor.process(id, 0).result()).isEqualTo(ProcessingResult.SENT);
 		verify(repository, times(3)).recordAttempt(id);
 		verify(sender, times(3)).send(content);
 	}
@@ -85,11 +85,12 @@ class NotificationProcessorTests {
 	void stopsAfterThreeTransientFailures() {
 		prepareClaim();
 		doThrow(new NotificationDeliveryException("Temporary error.", true)).when(sender).send(content);
-		when(repository.finish(id, Status.FAILED, "Temporary error.", null)).thenReturn(1);
+		when(repository.scheduleRetry(id, 0, "Temporary error.")).thenReturn(1);
 
-		assertThat(processor.process(id)).isEqualTo(ProcessingResult.FAILED);
+		assertThat(processor.process(id, 0)).isEqualTo(new ProcessingOutcome(ProcessingResult.RETRY_SCHEDULED, 1));
 		verify(repository, times(3)).recordAttempt(id);
 		verify(sender, times(3)).send(content);
+		verify(repository).scheduleRetry(id, 0, "Temporary error.");
 	}
 
 	@Test
@@ -97,11 +98,39 @@ class NotificationProcessorTests {
 		prepareClaim();
 		doThrow(new NotificationDeliveryException("Rate limit reached.", true, Duration.ofSeconds(5)))
 				.when(sender).send(content);
-		when(repository.finish(id, Status.FAILED, "Rate limit reached.", null)).thenReturn(1);
+		when(repository.scheduleRetry(id, 0, "Rate limit reached.")).thenReturn(1);
 
-		assertThat(processor.process(id)).isEqualTo(ProcessingResult.FAILED);
+		assertThat(processor.process(id, 0)).isEqualTo(new ProcessingOutcome(ProcessingResult.RETRY_SCHEDULED, 1));
 		verify(repository).recordAttempt(id);
 		verify(sender).send(content);
+	}
+
+	@Test
+	void sendsTheFailureAfterTheThirdDelayedRetryToFinalFailure() {
+		var thirdRetry = mock(Notification.class);
+		when(repository.claim(id, 3)).thenReturn(1);
+		when(repository.findById(id)).thenReturn(Optional.of(thirdRetry));
+		when(thirdRetry.getChannel()).thenReturn(Channel.EMAIL);
+		when(thirdRetry.getContent()).thenReturn(content);
+		when(sender.isAvailable()).thenReturn(true);
+		when(repository.recordAttempt(id)).thenReturn(1);
+		doThrow(new NotificationDeliveryException("Temporary error.", true)).when(sender).send(content);
+		when(repository.finish(id, Status.FAILED, "Temporary error.", null)).thenReturn(1);
+
+		assertThat(processor.process(id, 3)).isEqualTo(new ProcessingOutcome(ProcessingResult.FAILED, 3));
+		verify(repository, never()).scheduleRetry(id, 3, "Temporary error.");
+	}
+
+	@Test
+	void republishesAStoredRetryWhenAnOldDeliveryIsRedelivered() {
+		var retryWaiting = mock(Notification.class);
+		when(repository.findById(id)).thenReturn(Optional.of(retryWaiting));
+		when(retryWaiting.getStatus()).thenReturn(Status.RETRY_WAIT);
+		when(retryWaiting.getRetryCount()).thenReturn(2);
+
+		assertThat(processor.process(id, 0)).isEqualTo(new ProcessingOutcome(ProcessingResult.RETRY_PENDING, 2));
+		verify(repository, never()).recordAttempt(any());
+		verify(sender, never()).send(any());
 	}
 
 	@Test
@@ -110,23 +139,23 @@ class NotificationProcessorTests {
 		when(alreadyProcessed.getStatus()).thenReturn(Status.SENT, Status.PROCESSING);
 		when(repository.findById(id)).thenReturn(Optional.of(alreadyProcessed));
 
-		assertThat(processor.process(id)).isEqualTo(ProcessingResult.ALREADY_FINALIZED);
-		assertThat(processor.process(id)).isEqualTo(ProcessingResult.ALREADY_PROCESSING);
+		assertThat(processor.process(id, 0).result()).isEqualTo(ProcessingResult.ALREADY_FINALIZED);
+		assertThat(processor.process(id, 0).result()).isEqualTo(ProcessingResult.ALREADY_PROCESSING);
 		verify(sender, never()).send(any());
 		verify(repository, never()).recordAttempt(any());
 	}
 
 	@Test
 	void distinguishesMissingIdsAndInfrastructureFailures() {
-		assertThat(processor.process(id)).isEqualTo(ProcessingResult.NOT_FOUND);
-		when(repository.claim(id)).thenThrow(new IllegalStateException("Database unavailable"));
+		assertThat(processor.process(id, 0).result()).isEqualTo(ProcessingResult.NOT_FOUND);
+		when(repository.claim(id, 0)).thenThrow(new IllegalStateException("Database unavailable"));
 
-		assertThatThrownBy(() -> processor.process(id)).isInstanceOf(NotificationProcessingException.class);
+		assertThatThrownBy(() -> processor.process(id, 0)).isInstanceOf(NotificationProcessingException.class);
 		verify(sender, never()).send(any());
 	}
 
 	private void prepareClaim() {
-		when(repository.claim(id)).thenReturn(1);
+		when(repository.claim(id, 0)).thenReturn(1);
 		when(repository.findById(id)).thenReturn(Optional.of(notification));
 		when(repository.recordAttempt(id)).thenReturn(1);
 	}

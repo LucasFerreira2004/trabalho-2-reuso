@@ -1,38 +1,31 @@
 package com.reusable.notificator.service.notification.application.submission;
 
-import java.util.Optional;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
 import com.reusable.notificator.service.notification.application.channel.NotificationSenderRegistry;
 import com.reusable.notificator.service.notification.infrastructure.persistence.Notification;
-import com.reusable.notificator.service.notification.infrastructure.persistence.NotificationRepository;
 import com.reusable.notificator.service.notification.infrastructure.persistence.NotificationRequestStore;
 import com.reusable.notificator.service.notification.model.Channel;
 import jakarta.mail.internet.AddressException;
 import jakarta.mail.internet.InternetAddress;
 import jakarta.validation.Validator;
-import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
-@Profile("!gateway")
 public class NotificationService {
 
-	private final NotificationRepository repository;
 	private final NotificationRequestStore requests;
-	private final ObjectProvider<NotificationPublisher> publishers;
+	private final NotificationPublisher publisher;
 	private final Validator validator;
 	private final NotificationSenderRegistry registry;
 
-	NotificationService(NotificationRepository repository, NotificationRequestStore requests,
-			ObjectProvider<NotificationPublisher> publishers, Validator validator, NotificationSenderRegistry registry) {
-		this.repository = repository;
+	NotificationService(NotificationRequestStore requests, NotificationPublisher publisher, Validator validator,
+			NotificationSenderRegistry registry) {
 		this.requests = requests;
-		this.publishers = publishers;
+		this.publisher = publisher;
 		this.validator = validator;
 		this.registry = registry;
 	}
@@ -44,10 +37,6 @@ public class NotificationService {
 		var id = requests.prepareNotification(requestId, () -> createNotification(request));
 		if (id.isEmpty()) {
 			return;
-		}
-		var publisher = publishers.getIfAvailable();
-		if (publisher == null) {
-			throw new NotificationPublicationException("Notification publisher is unavailable.");
 		}
 		// If confirmation is lost, the intake consumer can retry using this same committed ID.
 		publisher.publish(id.get());
@@ -62,10 +51,6 @@ public class NotificationService {
 			throw new ChannelUnavailable(request.channel());
 		}
 		return new Notification(request.source(), request.channel(), request.content());
-	}
-
-	public Optional<Notification> find(UUID id) {
-		return repository.findById(id);
 	}
 
 	private void validate(SubmitNotificationRequest request) {

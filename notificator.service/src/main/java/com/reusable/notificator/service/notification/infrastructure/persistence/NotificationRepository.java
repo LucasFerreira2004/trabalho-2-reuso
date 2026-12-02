@@ -13,8 +13,11 @@ public interface NotificationRepository extends JpaRepository<Notification, UUID
 
 	@Modifying
 	@Transactional
-	@Query("update Notification n set n.status = PROCESSING where n.id = :id and n.status = PENDING")
-	int claim(UUID id);
+	@Query("""
+			update Notification n set n.status = PROCESSING
+			where n.id = :id and n.retryCount = :retryCount and n.status in (PENDING, RETRY_WAIT)
+			""")
+	int claim(UUID id, int retryCount);
 
 	@Modifying
 	@Transactional
@@ -23,6 +26,15 @@ public interface NotificationRepository extends JpaRepository<Notification, UUID
 			where n.id = :id and n.status = PROCESSING
 			""")
 	int recordAttempt(UUID id);
+
+	@Modifying
+	@Transactional
+	@Query("""
+			update Notification n set n.status = RETRY_WAIT, n.retryCount = n.retryCount + 1,
+				n.errorMessage = :errorMessage
+			where n.id = :id and n.status = PROCESSING and n.retryCount = :retryCount
+			""")
+	int scheduleRetry(UUID id, int retryCount, String errorMessage);
 
 	@Modifying
 	@Transactional

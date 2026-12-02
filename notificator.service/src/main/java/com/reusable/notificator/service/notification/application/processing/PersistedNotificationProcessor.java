@@ -18,6 +18,8 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 class PersistedNotificationProcessor implements NotificationProcessor {
 
+	private static final int MAX_RETRIES = 3;
+
 	private final NotificationRepository repository;
 	private final NotificationSenderRegistry registry;
 	private final Retry retry;
@@ -30,34 +32,46 @@ class PersistedNotificationProcessor implements NotificationProcessor {
 
 	@Override
 	@Transactional(propagation = Propagation.NOT_SUPPORTED)
-	public ProcessingResult process(UUID id) {
+	public ProcessingOutcome process(UUID id, int retryCount) {
 		try {
-			if (repository.claim(id) == 0) {
-				return repository.findById(id).map(this::priorResult).orElse(ProcessingResult.NOT_FOUND);
+			if (repository.claim(id, retryCount) == 0) {
+				return repository.findById(id).map(notification -> priorResult(notification, retryCount))
+						.orElse(outcome(ProcessingResult.NOT_FOUND, retryCount));
 			}
 			var notification = repository.findById(id).orElseThrow();
 			var sender = registry.find(notification.getChannel());
 			if (sender.isEmpty() || !sender.get().isAvailable()) {
-				return fail(id, "No sender is available for this channel.");
+				return fail(id, retryCount, "No sender is available for this channel.");
 			}
 			try {
 				var content = notification.getContent();
 				retry.executeRunnable(() -> deliver(id, sender.get(), content));
 			} catch (NotificationDeliveryException failure) {
-				return fail(id, failure.getMessage());
+				if (failure.isRetryable() && retryCount < MAX_RETRIES) {
+					requireUpdated(repository.scheduleRetry(id, retryCount, failure.getMessage()));
+					return outcome(ProcessingResult.RETRY_SCHEDULED, retryCount + 1);
+				}
+				return fail(id, retryCount, failure.getMessage());
 			}
 			requireUpdated(repository.finish(id, Status.SENT, null, Instant.now()));
-			return ProcessingResult.SENT;
+			return outcome(ProcessingResult.SENT, retryCount);
 		} catch (RuntimeException failure) {
 			throw new NotificationProcessingException("Could not process notification " + id + ".", failure);
 		}
 	}
 
-	private ProcessingResult priorResult(Notification notification) {
-		return switch (notification.getStatus()) {
-			case PROCESSING -> ProcessingResult.ALREADY_PROCESSING;
-			case SENT, FAILED -> ProcessingResult.ALREADY_FINALIZED;
-			case PENDING -> throw new IllegalStateException("Processing claim did not persist.");
+	private ProcessingOutcome priorResult(Notification notification, int retryCount) {
+		var status = notification.getStatus();
+		if (status == Status.RETRY_WAIT && notification.getRetryCount() > retryCount) {
+			return outcome(ProcessingResult.RETRY_PENDING, notification.getRetryCount());
+		}
+		return switch (status) {
+			case PROCESSING -> outcome(ProcessingResult.ALREADY_PROCESSING, retryCount);
+			case RETRY_WAIT -> outcome(ProcessingResult.ALREADY_PROCESSING, retryCount);
+			case SENT, FAILED -> outcome(ProcessingResult.ALREADY_FINALIZED, retryCount);
+			case PENDING -> notification.getRetryCount() == retryCount
+					? outcome(ProcessingResult.ALREADY_PROCESSING, retryCount)
+					: outcome(ProcessingResult.NOT_FOUND, retryCount);
 		};
 	}
 
@@ -66,9 +80,13 @@ class PersistedNotificationProcessor implements NotificationProcessor {
 		sender.send(content);
 	}
 
-	private ProcessingResult fail(UUID id, String errorMessage) {
+	private ProcessingOutcome fail(UUID id, int retryCount, String errorMessage) {
 		requireUpdated(repository.finish(id, Status.FAILED, errorMessage, null));
-		return ProcessingResult.FAILED;
+		return outcome(ProcessingResult.FAILED, retryCount);
+	}
+
+	private ProcessingOutcome outcome(ProcessingResult result, int retryCount) {
+		return new ProcessingOutcome(result, retryCount);
 	}
 
 	private void requireUpdated(int updated) {

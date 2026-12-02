@@ -1,50 +1,14 @@
 # Guia técnico do serviço de notificações
 
-Siga o [guia de execução na raiz](../README.md#como-executar-localmente) para subir PostgreSQL, RabbitMQ e Mailpit, depois iniciar o gateway e o núcleo em terminais separados. O Flyway aplica as migrações e o Hibernate valida o esquema na inicialização.
+Copie `.env-example` para `.env` se ainda não existir e execute `docker compose up --build -d`. O Compose inicia PostgreSQL, RabbitMQ, Mailpit e o serviço; o Flyway aplica as migrações e o Hibernate valida o esquema na inicialização. O painel RabbitMQ fica em `http://127.0.0.1:15672` e o Mailpit em `http://127.0.0.1:8025`.
 
-## API
+O serviço não expõe API HTTP nem aceita pedidos por controllers. Clientes iniciam pedidos publicando diretamente via AMQP na fila de entrada. O processo consome essa fila, persiste e valida o pedido, e publica o ID persistido na fila de entrega.
 
-| Processo | Método e caminho | Resultado |
-| --- | --- | --- |
-| Gateway | `POST /requests` | HTTP 202 com `requestId`, `Location` para consulta e estado registrado |
-| Gateway | `GET /requests/{id}` | HTTP 200 com o estado do pedido e, quando disponível, o ID e o estado do envio |
-| Núcleo | `GET /notifications/{id}` | HTTP 200 com status, tentativas, datas e motivo de falha do envio |
+## Contrato de entrada AMQP
 
-Envie um UUID no cabeçalho `Idempotency-Key`. Um corpo inválido ou um UUID malformado recebe HTTP 400. Corpo HTTP acima de 32 KiB recebe 413. Consultas de IDs desconhecidos recebem 404. Se a chave já estiver associada a outro conteúdo, o gateway retorna 409. Quando a publicação fica sem confirmação, ele retorna 503. Repetir com a mesma chave e o mesmo conteúdo preserva a identidade do pedido.
+Publique na exchange padrão sem nome (`""`) usando como routing key o nome configurado em `NOTIFICATION_INTAKE_QUEUE`. Defina o conteúdo como `application/json` e a entrega como persistente. Gere um UUID em `requestId` para cada pedido lógico e reutilize-o ao repetir a publicação do mesmo conteúdo; uma chave já associada a outro conteúdo é rejeitada. O limite do corpo é 64 KiB.
 
-O campo `source` identifica o sistema consumidor. O campo `message` contém o texto pronto. Para `EMAIL`, informe um único endereço em `recipient` e um `subject` de uma linha. Para `TELEGRAM`, use um ID numérico de chat em `recipient`. O núcleo valida essas regras ao consumir o pedido. [Swagger do gateway](http://127.0.0.1:8081/swagger-ui/index.html) · [Swagger do núcleo](http://127.0.0.1:8080/swagger-ui/index.html)
-
-| `requestStatus` | Significado |
-| --- | --- |
-| `RECEIVED` | O gateway registrou a chave e a confirmação da fila ainda está pendente |
-| `QUEUED` | O RabbitMQ aceitou o pedido na fila de entrada |
-| `ACCEPTED` | A notificação foi encaminhada para envio. Consulte `deliveryStatus` para acompanhar a entrega |
-| `REJECTED` | O núcleo rejeitou o conteúdo ou o canal solicitado |
-| `FAILED` | O processamento do pedido terminou sem confirmação. Se houver um `notificationId`, o estado do envio ajuda a avaliar uma entrega tardia |
-
-### Enviar pelo Telegram
-
-Preencha `TELEGRAM_BOT_TOKEN` no `.env` e reinicie o núcleo com as variáveis carregadas. Inicie uma conversa com o bot ou adicione-o a um grupo de teste. Substitua `-1234` pelo ID numérico desse chat.
-
-```bash
-REQUEST_ID=$(python3 -c 'import uuid; print(uuid.uuid4())')
-curl -i http://127.0.0.1:8081/requests \
-  -H "Idempotency-Key: $REQUEST_ID" \
-  -H 'Content-Type: application/json' \
-  -d '{"source":"telegram-demo","channel":"TELEGRAM","recipient":"-1234","message":"Confirmação de agendamento."}'
-```
-
-Consulte o registro pelo `requestId`. Com o token vazio, o núcleo marca pedidos de Telegram como `REJECTED` e continua processando e-mails.
-
-```bash
-curl -i "http://127.0.0.1:8081/requests/$REQUEST_ID"
-```
-
-## Mensageria e recuperação
-
-A fila `notifications.intake.queue` é a entrada para novos pedidos. O gateway publica o pedido completo nela. O núcleo consome a mensagem, valida o conteúdo e grava a notificação junto ao vínculo com o `requestId`. A transação termina antes da publicação na fila de envio. Se a publicação falhar ou ficar sem confirmação, uma nova tentativa reaproveita o mesmo `notificationId`. O consumidor de entrada faz até três tentativas por entrega para falhas transitórias. Ao rejeitar uma mensagem, o RabbitMQ usa `notifications.intake.dlx` para encaminhá-la à DLQ `notifications.intake.dlq`.
-
-Um produtor AMQP pode publicar diretamente na exchange padrão com a routing key `notifications.intake.queue`, conteúdo `application/json` e modo de entrega persistente. Gere um UUID por pedido e mantenha-o em reentregas do mesmo conteúdo. O limite da mensagem de entrada é 64 KiB. O formato é este.
+Exemplo de payload:
 
 ```json
 {
@@ -59,9 +23,17 @@ Um produtor AMQP pode publicar diretamente na exchange padrão com a routing key
 }
 ```
 
-A fila de envio `notifications.queue` recebe só o `notificationId`. Seu consumidor recupera os dados do PostgreSQL e confirma entregas bem-sucedidas e repetidas. Falhas definitivas, IDs desconhecidos e erros de processamento seguem pela exchange `notifications.dlx` para `notifications.dlq`.
+O campo `source` identifica o sistema consumidor e `message` contém o texto pronto. Para `EMAIL`, informe um único endereço em `recipient` e um `subject` de uma linha. Para `TELEGRAM`, use um ID numérico de chat em `recipient`. O consumidor valida esses campos antes de persistir e encaminhar o pedido.
 
-O Retry do provedor faz até três chamadas no total para falhas transitórias. Para o Telegram, um intervalo solicitado de até dois segundos é respeitado. Intervalos maiores encerram a tentativa de entrega. O status `SENT` indica aceitação pelo provedor.
+Para enviar pelo Telegram, configure `TELEGRAM_BOT_TOKEN`, inicie uma conversa com o bot ou adicione-o a um grupo de teste e publique um pedido com `channel` igual a `TELEGRAM` e o ID numérico do chat em `recipient`. Com o token vazio, o pedido é registrado como rejeitado.
+
+## Mensageria e recuperação
+
+A fila `notifications.intake.queue` é a entrada para novos pedidos. O consumidor persiste o pedido junto ao vínculo com o `requestId` antes de confirmar a mensagem. Depois, publica o `notificationId` persistido na fila de entrega. Se essa publicação falhar ou ficar sem confirmação, a reentrega da mensagem de entrada reaproveita o mesmo ID. O consumidor de entrada faz até três tentativas por entrega para falhas transitórias. Mensagens rejeitadas seguem pela exchange `notifications.intake.dlx` para a DLQ `notifications.intake.dlq`.
+
+A fila de envio `notifications.queue` recebe o `notificationId` e um contador interno de retry. Seu consumidor recupera os dados do PostgreSQL e confirma entregas bem-sucedidas e repetidas. O serviço declara as filas de entrada e entrega, as respectivas DLQs e três filas de retry duráveis: `notifications.retry.15m.queue`, `notifications.retry.1h.queue` e `notifications.retry.4h.queue`. Cada retry queue usa TTL e dead-letter para devolver a mensagem à fila `notifications.queue`.
+
+Em uma falha transitória, o serviço grava o contador no PostgreSQL e publica a mensagem na primeira fila de retry; ao retornar e falhar de novo, progride para a segunda e depois para a terceira. Se o envio falhar após a mensagem voltar da terceira fila, o registro fica `FAILED` e a mensagem é rejeitada para a DLQ `notifications.dlq`. Falhas definitivas também vão diretamente à DLQ. O envio para uma fila de retry só é confirmado depois de uma confirmação do RabbitMQ; se a publicação falhar, a mensagem original é reencaminhada para nova tentativa. O Retry local do provedor ainda faz até três chamadas no total por processamento para falhas transitórias; para o Telegram, um intervalo solicitado de até dois segundos é respeitado. O status `SENT` indica aceitação pelo provedor.
 
 Para inspecionar a DLQ com a aplicação em execução, acesse a página da fila `notifications.queue` no painel do RabbitMQ. Use **Publish message** com a propriedade `content_type` definida como `application/json` e o corpo abaixo. O UUID de teste deve ser desconhecido no banco. Na fila `notifications.dlq`, inspecione o payload e o cabeçalho `x-death` com motivo `rejected`. [Painel do RabbitMQ](http://127.0.0.1:15672)
 
@@ -69,9 +41,7 @@ Para inspecionar a DLQ com a aplicação em execução, acesse a página da fila
 {"notificationId":"cc1f0665-ad29-4b64-82ba-be04bff025f8"}
 ```
 
-A persistência e a publicação são operações independentes. Uma interrupção durante `PROCESSING` pode exigir recuperação manual. A reivindicação do estado no banco reduz duplicações, com possibilidade de reentrega pelo broker. A API está configurada para demonstração local em loopback e aceita solicitações sem autenticação.
-
-O perfil de desenvolvimento `core-demo` continua consumindo do RabbitMQ na entrada e usa um executor em memória para o envio. A execução padrão usa RabbitMQ nas duas etapas.
+A persistência e a publicação são operações independentes. Uma interrupção durante `PROCESSING` pode exigir recuperação manual. A reivindicação do estado no banco reduz duplicações, com possibilidade de reentrega pelo broker. Não há endpoint HTTP para consultar o estado; os dados de pedido e entrega ficam no PostgreSQL e as mensagens rejeitadas ficam nas respectivas DLQs.
 
 ## Variáveis de ambiente
 
@@ -88,13 +58,19 @@ O perfil de desenvolvimento `core-demo` continua consumindo do RabbitMQ na entra
 | `RABBITMQ_USER` | `notifications` | Usuário do broker e do painel |
 | `RABBITMQ_PASSWORD` | `change-me-local` | Senha local do broker e do painel |
 | `SPRING_RABBITMQ_VIRTUALHOST` | `/` | Virtual host do broker |
-| `NOTIFICATION_GATEWAY_PORT` | `8081` | Porta HTTP do processo com perfil `gateway` |
 | `NOTIFICATION_INTAKE_QUEUE` | `notifications.intake.queue` | Fila de entrada |
 | `NOTIFICATION_INTAKE_DEAD_LETTER_EXCHANGE` | `notifications.intake.dlx` | Exchange de pedidos rejeitados |
 | `NOTIFICATION_INTAKE_DEAD_LETTER_QUEUE` | `notifications.intake.dlq` | Fila de pedidos rejeitados |
 | `NOTIFICATION_QUEUE` | `notifications.queue` | Fila de envio |
 | `NOTIFICATION_DEAD_LETTER_EXCHANGE` | `notifications.dlx` | Exchange de mensagens rejeitadas |
 | `NOTIFICATION_DEAD_LETTER_QUEUE` | `notifications.dlq` | Fila de mensagens rejeitadas |
+| `NOTIFICATION_RETRY_RETURN_EXCHANGE` | `notifications.retry.return` | Exchange que devolve retries à fila de entrega |
+| `NOTIFICATION_RETRY_FIRST_QUEUE` | `notifications.retry.15m.queue` | Primeira fila de retry |
+| `NOTIFICATION_RETRY_FIRST_DURATION` | `PT15M` | TTL da primeira fila (15 minutos) |
+| `NOTIFICATION_RETRY_SECOND_QUEUE` | `notifications.retry.1h.queue` | Segunda fila de retry |
+| `NOTIFICATION_RETRY_SECOND_DURATION` | `PT1H` | TTL da segunda fila (1 hora) |
+| `NOTIFICATION_RETRY_THIRD_QUEUE` | `notifications.retry.4h.queue` | Terceira fila de retry |
+| `NOTIFICATION_RETRY_THIRD_DURATION` | `PT4H` | TTL da terceira fila (4 horas) |
 | `NOTIFICATION_PUBLISH_CONFIRM_TIMEOUT_MS` | `5000` | Tempo de espera pela confirmação |
 | `NOTIFICATION_FROM` | `notifications@example.com` | Remetente de e-mail |
 | `SMTP_HOST` | `localhost` | Host SMTP |
@@ -102,25 +78,25 @@ O perfil de desenvolvimento `core-demo` continua consumindo do RabbitMQ na entra
 | `SMTP_USERNAME`, `SMTP_PASSWORD` | Vazias | Credenciais do servidor SMTP |
 | `SMTP_AUTH` | `false` | Autenticação SMTP |
 | `SMTP_STARTTLS` | `false` | Exigência de STARTTLS |
+| `MAILPIT_WEB_PORT` | `8025` | Porta local da interface de e-mail de desenvolvimento |
 | `TELEGRAM_BOT_TOKEN` | Vazio | Token do bot |
 | `TELEGRAM_API_URL` | `https://api.telegram.org` | URL do provedor do Telegram |
 | `TELEGRAM_TIMEOUT_MS` | `5000` | Tempo limite das chamadas ao Telegram |
 
-As credenciais de inicialização do PostgreSQL e do RabbitMQ valem na criação dos respectivos volumes. Mantenha o `.env` fora do Git e use credenciais específicas para cada ambiente. [Modelo de configuração local](../.env.example)
+As credenciais de inicialização do PostgreSQL e do RabbitMQ valem na criação dos respectivos volumes. Mantenha o `.env` fora do Git e use credenciais específicas para cada ambiente; `.env-example` contém valores apenas para desenvolvimento local.
 
 ## Testes
 
-Dentro de `notificator.service/`, execute `./mvnw test` para a suíte unitária. Para incluir os testes com infraestrutura, suba PostgreSQL, RabbitMQ e Mailpit como descrito no guia de execução. Da raiz, carregue o `.env` e execute a suíte com as variáveis abaixo.
+Execute `./mvnw test` para a suíte unitária. Para incluir os testes com infraestrutura, suba PostgreSQL, RabbitMQ e Mailpit com `docker compose up -d`, carregue o `.env` e execute a suíte de integração.
 
 ```bash
 set -a
 . ./.env
 set +a
-cd notificator.service
 RUN_POSTGRES_TESTS=true RUN_RABBITMQ_TESTS=true \
   SMTP_HOST=127.0.0.1 SMTP_PORT=1025 SMTP_USERNAME= SMTP_PASSWORD= \
   SMTP_AUTH=false SMTP_STARTTLS=false NOTIFICATION_FROM=notifications@example.com \
   ./mvnw clean verify
 ```
 
-A suíte usa PostgreSQL, RabbitMQ e SMTP locais e um simulador HTTP para o Telegram. Ela verifica enfileiramento com o núcleo desligado, envio quando ele volta, reentrega com o mesmo ID, recuperação de publicação sem rota e encaminhamento para as duas DLQs. A confirmação em um chat real segue o roteiro de envio pelo Telegram acima.
+A suíte usa PostgreSQL, RabbitMQ e SMTP locais, além de um simulador HTTP apenas para o provedor Telegram. Os testes de integração publicam os pedidos diretamente via AMQP e verificam persistência, reentrega com o mesmo ID, publicação sem rota e encaminhamento para as duas DLQs. A confirmação em um chat real segue o roteiro de envio pelo Telegram acima.

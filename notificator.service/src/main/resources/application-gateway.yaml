@@ -1,2 +1,0 @@
-server:
-  port: ${NOTIFICATION_GATEWAY_PORT:8081}

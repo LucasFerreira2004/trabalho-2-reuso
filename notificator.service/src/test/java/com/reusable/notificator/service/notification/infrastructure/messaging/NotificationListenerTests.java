@@ -5,12 +5,14 @@ import java.util.UUID;
 
 import com.reusable.notificator.service.notification.application.processing.NotificationProcessingException;
 import com.reusable.notificator.service.notification.application.processing.NotificationProcessor;
+import com.reusable.notificator.service.notification.application.processing.ProcessingOutcome;
 import com.reusable.notificator.service.notification.application.processing.ProcessingResult;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.amqp.AmqpRejectAndDontRequeueException;
+import org.springframework.amqp.ImmediateRequeueAmqpException;
 import org.springframework.amqp.core.MessageBuilder;
 import org.springframework.amqp.core.MessageProperties;
 import org.springframework.amqp.listener.ListenerExecutionFailedException;
@@ -47,22 +49,25 @@ class NotificationListenerTests {
 	@MockitoBean
 	private NotificationProcessor processor;
 
+	@MockitoBean
+	private RetryNotificationPublisher retryPublisher;
+
 	private final UUID id = UUID.randomUUID();
 
 	@ParameterizedTest
 	@EnumSource(value = ProcessingResult.class, names = {"SENT", "ALREADY_FINALIZED", "ALREADY_PROCESSING"})
 	void acknowledgesSuccessfulOrDuplicateDelivery(ProcessingResult result) throws Exception {
-		when(processor.process(id)).thenReturn(result);
+		when(processor.process(id, 0)).thenReturn(new ProcessingOutcome(result, 0));
 
 		receive("{\"notificationId\":\"" + id + "\"}");
 
-		verify(processor).process(id);
+		verify(processor).process(id, 0);
 	}
 
 	@ParameterizedTest
 	@EnumSource(value = ProcessingResult.class, names = {"FAILED", "NOT_FOUND"})
 	void rejectsFailedOrUnknownNotificationWithoutRequeue(ProcessingResult result) {
-		when(processor.process(id)).thenReturn(result);
+		when(processor.process(id, 0)).thenReturn(new ProcessingOutcome(result, 0));
 
 		assertThatThrownBy(() -> receive("{\"notificationId\":\"" + id + "\"}"))
 				.isInstanceOf(ListenerExecutionFailedException.class)
@@ -71,11 +76,31 @@ class NotificationListenerTests {
 
 	@Test
 	void rejectsInfrastructureFailureWithoutRequeue() {
-		when(processor.process(id)).thenThrow(new NotificationProcessingException("Database failure", null));
+		when(processor.process(id, 0)).thenThrow(new NotificationProcessingException("Database failure", null));
 
 		assertThatThrownBy(() -> receive("{\"notificationId\":\"" + id + "\"}"))
 				.isInstanceOf(ListenerExecutionFailedException.class)
 				.hasCauseInstanceOf(AmqpRejectAndDontRequeueException.class);
+	}
+
+	@Test
+	void publishesATemporaryFailureToItsRetryQueueBeforeAcknowledging() throws Exception {
+		when(processor.process(id, 0)).thenReturn(new ProcessingOutcome(ProcessingResult.RETRY_SCHEDULED, 1));
+
+		receive("{\"notificationId\":\"" + id + "\"}");
+
+		verify(retryPublisher).publish(id, 1);
+	}
+
+	@Test
+	void requeuesWhenPublishingTheDelayedRetryFails() {
+		when(processor.process(id, 0)).thenReturn(new ProcessingOutcome(ProcessingResult.RETRY_SCHEDULED, 1));
+		org.mockito.Mockito.doThrow(new IllegalStateException("RabbitMQ unavailable"))
+				.when(retryPublisher).publish(id, 1);
+
+		assertThatThrownBy(() -> receive("{\"notificationId\":\"" + id + "\"}"))
+				.isInstanceOf(ListenerExecutionFailedException.class)
+				.hasCauseInstanceOf(ImmediateRequeueAmqpException.class);
 	}
 
 	@ParameterizedTest

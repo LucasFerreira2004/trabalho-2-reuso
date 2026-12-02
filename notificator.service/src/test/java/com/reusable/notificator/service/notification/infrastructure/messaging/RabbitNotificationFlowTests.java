@@ -2,10 +2,6 @@ package com.reusable.notificator.service.notification.infrastructure.messaging;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.HashSet;
@@ -19,8 +15,10 @@ import com.reusable.notificator.service.notification.application.submission.Noti
 import com.reusable.notificator.service.notification.application.submission.NotificationRequestReceipt;
 import com.reusable.notificator.service.notification.application.submission.NotificationRequestReceipt.State;
 import com.reusable.notificator.service.notification.application.submission.SubmitNotificationRequest;
+import com.reusable.notificator.service.notification.infrastructure.persistence.Notification;
 import com.reusable.notificator.service.notification.infrastructure.persistence.NotificationRepository;
 import com.reusable.notificator.service.notification.infrastructure.persistence.NotificationRequestStore;
+import com.reusable.notificator.service.notification.model.Status;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -35,18 +33,16 @@ import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.amqp.rabbit.listener.RabbitListenerEndpointRegistry;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
-import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @EnabledIfEnvironmentVariable(named = "RUN_RABBITMQ_TESTS", matches = "true")
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class RabbitNotificationFlowTests {
 
@@ -56,12 +52,13 @@ class RabbitNotificationFlowTests {
 	private static final String INTAKE = QUEUE + ".intake";
 	private static final String INTAKE_DLQ = INTAKE + ".dlq";
 	private static final String INTAKE_DLX = INTAKE + ".dlx";
+	private static final String RETRY_RETURN = QUEUE + ".retry.return";
+	private static final String RETRY_FIRST = QUEUE + ".retry.15m";
+	private static final String RETRY_SECOND = QUEUE + ".retry.1h";
+	private static final String RETRY_THIRD = QUEUE + ".retry.4h";
 	private static final JsonMapper JSON = JsonMapper.builder().build();
 	private static final AtomicInteger acceptedTelegramRequests = new AtomicInteger();
 	private static HttpServer telegram;
-
-	@LocalServerPort
-	private int port;
 
 	@Autowired
 	private RabbitTemplate rabbit;
@@ -84,7 +81,6 @@ class RabbitNotificationFlowTests {
 	@Autowired
 	private JdbcClient jdbc;
 
-	private final HttpClient http = HttpClient.newHttpClient();
 	private final Set<UUID> createdRequests = new HashSet<>();
 
 	@DynamicPropertySource
@@ -93,14 +89,18 @@ class RabbitNotificationFlowTests {
 		telegram.createContext("/bottest-token/sendMessage", exchange -> {
 			try (exchange) {
 				var request = JSON.readTree(exchange.getRequestBody());
-				boolean accepted = request.path("chat_id").asLong() == -1234;
+				long chatId = request.path("chat_id").asLong();
+				boolean accepted = chatId == -1234;
+				boolean temporaryFailure = chatId == -5678;
 				if (accepted) {
 					acceptedTelegramRequests.incrementAndGet();
 				}
-				var response = (accepted ? "{\"ok\":true}" : "{\"ok\":false,\"error_code\":400}")
+				var status = accepted ? 200 : temporaryFailure ? 500 : 400;
+				var response = (accepted ? "{\"ok\":true}"
+						: "{\"ok\":false,\"error_code\":" + status + "}")
 						.getBytes(StandardCharsets.UTF_8);
 				exchange.getResponseHeaders().set("Content-Type", "application/json");
-				exchange.sendResponseHeaders(accepted ? 200 : 400, response.length);
+				exchange.sendResponseHeaders(status, response.length);
 				exchange.getResponseBody().write(response);
 			}
 		});
@@ -113,6 +113,13 @@ class RabbitNotificationFlowTests {
 		properties.add("notification.intake.queue", () -> INTAKE);
 		properties.add("notification.intake.dead-letter-queue", () -> INTAKE_DLQ);
 		properties.add("notification.intake.dead-letter-exchange", () -> INTAKE_DLX);
+		properties.add("notification.retry.return-exchange", () -> RETRY_RETURN);
+		properties.add("notification.retry.queues.first.name", () -> RETRY_FIRST);
+		properties.add("notification.retry.queues.first.duration", () -> "PT0.1S");
+		properties.add("notification.retry.queues.second.name", () -> RETRY_SECOND);
+		properties.add("notification.retry.queues.second.duration", () -> "PT0.1S");
+		properties.add("notification.retry.queues.third.name", () -> RETRY_THIRD);
+		properties.add("notification.retry.queues.third.duration", () -> "PT0.1S");
 	}
 
 	@AfterEach
@@ -136,6 +143,10 @@ class RabbitNotificationFlowTests {
 		admin.deleteQueue(INTAKE);
 		admin.deleteQueue(INTAKE_DLQ);
 		admin.deleteExchange(INTAKE_DLX);
+		admin.deleteQueue(RETRY_FIRST);
+		admin.deleteQueue(RETRY_SECOND);
+		admin.deleteQueue(RETRY_THIRD);
+		admin.deleteExchange(RETRY_RETURN);
 	}
 
 	@Test
@@ -144,9 +155,9 @@ class RabbitNotificationFlowTests {
 				"subject", "Integration test", "message", "Test via RabbitMQ and SMTP"));
 
 		var details = awaitFinalStatus(id);
-		assertThat(details.path("status").asString()).isEqualTo("SENT");
-		assertThat(details.path("attempts").asInt()).isEqualTo(1);
-		assertThat(details.path("sentAt").isString()).isTrue();
+		assertThat(details.getStatus()).isEqualTo(Status.SENT);
+		assertThat(details.getAttempts()).isEqualTo(1);
+		assertThat(details.getSentAt()).isNotNull();
 	}
 
 	@Test
@@ -156,7 +167,7 @@ class RabbitNotificationFlowTests {
 		publishIntake(requestId, telegramRequest("-1234"));
 		publishIntake(requestId, telegramRequest("-1234"));
 		var id = awaitReceipt(requestId, State.ACCEPTED).notificationId();
-		assertThat(awaitFinalStatus(id).path("status").asString()).isEqualTo("SENT");
+		assertThat(awaitFinalStatus(id).getStatus()).isEqualTo(Status.SENT);
 
 		// A conflicting message is queued behind the duplicate and confirms both were consumed.
 		publishIntake(requestId, telegramRequest("-9999"));
@@ -169,7 +180,7 @@ class RabbitNotificationFlowTests {
 		// The queue has one consumer. Receiving the later rejection shows the duplicate was handled first.
 		assertRejected(unknownId);
 		assertThat(acceptedTelegramRequests.get()).isEqualTo(previousRequests + 1);
-		assertThat(awaitFinalStatus(id).path("attempts").asInt()).isEqualTo(1);
+		assertThat(awaitFinalStatus(id).getAttempts()).isEqualTo(1);
 	}
 
 	@Test
@@ -177,10 +188,38 @@ class RabbitNotificationFlowTests {
 		var id = submit(telegramRequest("-9999"));
 
 		var details = awaitFinalStatus(id);
-		assertThat(details.path("status").asString()).isEqualTo("FAILED");
-		assertThat(details.path("attempts").asInt()).isEqualTo(1);
-		assertThat(details.path("errorMessage").asString()).isEqualTo("Telegram rejected the message.");
+		assertThat(details.getStatus()).isEqualTo(Status.FAILED);
+		assertThat(details.getAttempts()).isEqualTo(1);
+		assertThat(details.getErrorMessage()).isEqualTo("Telegram rejected the message.");
 		assertRejected(id);
+	}
+
+	@Test
+	void retriesTemporaryFailuresThroughAllQueuesBeforeDeadLettering() throws Exception {
+		var id = submit(telegramRequest("-5678"));
+
+		var details = awaitFinalStatus(id);
+		assertThat(details.getStatus()).isEqualTo(Status.FAILED);
+		assertThat(details.getRetryCount()).isEqualTo(3);
+		assertThat(details.getAttempts()).isEqualTo(12);
+		assertThat(details.getErrorMessage()).isEqualTo("Telegram is temporarily unavailable.");
+		assertRejected(id);
+	}
+
+	@Test
+	void acceptsRequestsDirectlyFromAmqpWhileTheIntakeConsumerIsOffline() throws Exception {
+		var intakeListener = listeners.getListenerContainer("notificationIntakeListener");
+		intakeListener.stop();
+		var requestId = UUID.randomUUID();
+		try {
+			publishIntake(requestId, telegramRequest("-1234"));
+			assertThat(admin.getQueueInfo(INTAKE).getMessageCount()).isEqualTo(1);
+			assertThat(requests.find(requestId)).isEmpty();
+		} finally {
+			intakeListener.start();
+		}
+		var receipt = awaitReceipt(requestId, State.ACCEPTED);
+		assertThat(awaitFinalStatus(receipt.notificationId()).getStatus()).isEqualTo(Status.SENT);
 	}
 
 	@Test
@@ -242,16 +281,12 @@ class RabbitNotificationFlowTests {
 		});
 	}
 
-	private JsonNode awaitFinalStatus(UUID id) throws Exception {
+	private Notification awaitFinalStatus(UUID id) throws Exception {
 		long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
 		do {
-			var response = http.send(HttpRequest.newBuilder(apiUri("/notifications/" + id))
-					.timeout(Duration.ofSeconds(3)).GET().build(), HttpResponse.BodyHandlers.ofString());
-			assertThat(response.statusCode()).isEqualTo(200);
-			var details = JSON.readTree(response.body());
-			var status = details.path("status").asString();
-			if (status.equals("SENT") || status.equals("FAILED")) {
-				return details;
+			var notification = repository.findById(id).orElseThrow();
+			if (notification.getStatus() == Status.SENT || notification.getStatus() == Status.FAILED) {
+				return notification;
 			}
 			Thread.sleep(100);
 		} while (System.nanoTime() < deadline);
@@ -262,14 +297,10 @@ class RabbitNotificationFlowTests {
 		var message = rabbit.receive(DLQ, 5000);
 		assertThat(message).isNotNull();
 		assertThat(JSON.readValue(message.getBody(), NotificationMessage.class).notificationId()).isEqualTo(id);
-		assertThat(message.getMessageProperties().getXDeathHeader()).singleElement().satisfies(death -> {
-			assertThat(death.get("queue")).hasToString(QUEUE);
-			assertThat(death.get("reason")).hasToString("rejected");
-			assertThat(death.get("count")).isEqualTo(1L);
-		});
+		var rejectedDeath = message.getMessageProperties().getXDeathHeader().stream()
+				.filter(death -> QUEUE.equals(death.get("queue")) && "rejected".equals(death.get("reason")))
+				.findFirst().orElseThrow();
+		assertThat(rejectedDeath.get("count")).isEqualTo(1L);
 	}
 
-	private URI apiUri(String path) {
-		return URI.create("http://127.0.0.1:" + port + path);
-	}
 }

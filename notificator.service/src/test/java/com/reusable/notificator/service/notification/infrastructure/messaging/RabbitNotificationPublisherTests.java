@@ -31,7 +31,8 @@ class RabbitNotificationPublisherTests {
 	@Test
 	void publishesTheIdAsAPersistentJsonMessage() {
 		doAnswer(call -> {
-			var converter = new NotificationQueueConfiguration().notificationMessageConverter();
+			var configuration = new NotificationQueueConfiguration();
+			var converter = configuration.notificationMessageConverter(configuration.notificationJsonMapper());
 			var properties = new MessageProperties();
 			properties.setDeliveryMode(MessageDeliveryMode.NON_PERSISTENT);
 			var message = converter.toMessage(call.getArgument(2), properties);
@@ -39,7 +40,7 @@ class RabbitNotificationPublisherTests {
 			var published = persistentDelivery.postProcessMessage(message);
 			assertThat(published.getMessageProperties().getDeliveryMode()).isEqualTo(MessageDeliveryMode.PERSISTENT);
 			assertThat(published.getMessageProperties().getContentType()).isEqualTo(MessageProperties.CONTENT_TYPE_JSON);
-			assertThat(published.getBody()).asString().isEqualTo("{\"notificationId\":\"" + id + "\"}");
+			assertThat(published.getBody()).asString().isEqualTo("{\"notificationId\":\"" + id + "\",\"retryCount\":0}");
 			CorrelationData correlation = call.getArgument(4);
 			correlation.getFuture().complete(new CorrelationData.Confirm(true, null));
 			return null;

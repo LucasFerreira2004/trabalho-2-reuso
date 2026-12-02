@@ -4,11 +4,9 @@ import java.util.UUID;
 
 import com.reusable.notificator.service.notification.application.submission.NotificationPublisher;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
 
 @Component
-@Profile("!core-demo & !gateway")
 class RabbitNotificationPublisher implements NotificationPublisher {
 
 	private final ConfirmedRabbitPublisher publisher;

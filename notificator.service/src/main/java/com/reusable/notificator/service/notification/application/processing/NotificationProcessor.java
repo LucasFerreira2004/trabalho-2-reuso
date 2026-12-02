@@ -9,5 +9,5 @@ public interface NotificationProcessor {
 	 *
 	 * @throws NotificationProcessingException if an infrastructure failure prevents returning a reliable outcome
 	 */
-	ProcessingResult process(UUID id) throws NotificationProcessingException;
+	ProcessingOutcome process(UUID id, int retryCount) throws NotificationProcessingException;
 }
