@@ -1,8 +1,8 @@
 # Guia técnico do serviço de notificações
 
-Copie `.env-example` para `.env` se ainda não existir e execute `docker compose up --build -d`. O Compose inicia PostgreSQL, RabbitMQ, Mailpit e o serviço; o Flyway aplica as migrações e o Hibernate valida o esquema na inicialização. O painel RabbitMQ fica em `http://127.0.0.1:15672` e o Mailpit em `http://127.0.0.1:8025`.
+O [roteiro no README principal](../README.md) mostra como configurar Gmail ou Mailpit, subir o Compose, enviar pelo Postman ou Insomnia e executar o teste de retry. Na inicialização, o Flyway aplica as migrações e o Hibernate valida o esquema.
 
-O serviço não expõe API HTTP nem aceita pedidos por controllers. Clientes iniciam pedidos publicando diretamente via AMQP na fila de entrada. O processo consome essa fila, persiste e valida o pedido, e publica o ID persistido na fila de entrega.
+Os sistemas consumidores publicam pedidos via AMQP na fila de entrada. Para testes manuais, um cliente HTTP pode publicar pela API de gerenciamento do RabbitMQ. O serviço consome a fila de entrada, valida e persiste o pedido, e publica o ID persistido na fila de entrega.
 
 ## Contrato de entrada AMQP
 
@@ -73,7 +73,7 @@ A persistência e a publicação são operações independentes. Uma interrupç�
 | `NOTIFICATION_RETRY_THIRD_DURATION` | `PT4H` | TTL da terceira fila (4 horas) |
 | `NOTIFICATION_PUBLISH_CONFIRM_TIMEOUT_MS` | `5000` | Tempo de espera pela confirmação |
 | `NOTIFICATION_FROM` | `notifications@example.com` | Remetente de e-mail |
-| `SMTP_HOST` | `localhost` | Host SMTP |
+| `SMTP_HOST` | `localhost` | Host SMTP. Use `mailpit` para acessá-lo de dentro do Compose |
 | `SMTP_PORT` | `1025` | Porta SMTP |
 | `SMTP_USERNAME`, `SMTP_PASSWORD` | Vazias | Credenciais do servidor SMTP |
 | `SMTP_AUTH` | `false` | Autenticação SMTP |
@@ -87,16 +87,20 @@ As credenciais de inicialização do PostgreSQL e do RabbitMQ valem na criação
 
 ## Testes
 
-Execute `./mvnw test` para a suíte unitária. Para incluir os testes com infraestrutura, suba PostgreSQL, RabbitMQ e Mailpit com `docker compose up -d`, carregue o `.env` e execute a suíte de integração.
+Na pasta `notificator.service`, execute `./mvnw test` para rodar os testes sem infraestrutura externa. Para rodar a suíte completa, inicie o PostgreSQL, o RabbitMQ e o Mailpit. O comando publica a porta SMTP do Mailpit em `1025`, inclusive quando o `.env` está configurado para o Gmail.
 
 ```bash
-set -a
-. ./.env
-set +a
-RUN_POSTGRES_TESTS=true RUN_RABBITMQ_TESTS=true \
-  SMTP_HOST=127.0.0.1 SMTP_PORT=1025 SMTP_USERNAME= SMTP_PASSWORD= \
-  SMTP_AUTH=false SMTP_STARTTLS=false NOTIFICATION_FROM=notifications@example.com \
-  ./mvnw clean verify
+SMTP_PORT=1025 docker compose up -d --wait postgres rabbitmq mailpit
+
+(
+  set -a
+  source ./.env
+  set +a
+  RUN_POSTGRES_TESTS=true RUN_RABBITMQ_TESTS=true \
+    SMTP_HOST=127.0.0.1 SMTP_PORT=1025 SMTP_USERNAME= SMTP_PASSWORD= \
+    SMTP_AUTH=false SMTP_STARTTLS=false NOTIFICATION_FROM=notifications@example.com \
+    ./mvnw clean verify
+)
 ```
 
 A suíte usa PostgreSQL, RabbitMQ e SMTP locais, além de um simulador HTTP apenas para o provedor Telegram. Os testes de integração publicam os pedidos diretamente via AMQP e verificam persistência, reentrega com o mesmo ID, publicação sem rota e encaminhamento para as duas DLQs. A confirmação em um chat real segue o roteiro de envio pelo Telegram acima.
