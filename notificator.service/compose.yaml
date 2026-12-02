@@ -49,8 +49,6 @@ services:
       POSTGRES_PORT: "5432"
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_PORT: "5672"
-      SMTP_HOST: mailpit
-      SMTP_PORT: "1025"
     depends_on:
       postgres:
         condition: service_healthy
