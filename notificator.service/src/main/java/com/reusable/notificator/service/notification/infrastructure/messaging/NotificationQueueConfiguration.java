@@ -19,6 +19,17 @@ class NotificationQueueConfiguration {
 	Declarables notificationQueues(@Value("${notification.queue}") String queueName,
 			@Value("${notification.dead-letter-exchange}") String deadLetterExchangeName,
 			@Value("${notification.dead-letter-queue}") String deadLetterQueueName) {
+		return deadLetteredQueue(queueName, deadLetterExchangeName, deadLetterQueueName);
+	}
+
+	@Bean
+	Declarables notificationIntakeQueues(@Value("${notification.intake.queue}") String queueName,
+			@Value("${notification.intake.dead-letter-exchange}") String deadLetterExchangeName,
+			@Value("${notification.intake.dead-letter-queue}") String deadLetterQueueName) {
+		return deadLetteredQueue(queueName, deadLetterExchangeName, deadLetterQueueName);
+	}
+
+	private Declarables deadLetteredQueue(String queueName, String deadLetterExchangeName, String deadLetterQueueName) {
 		var deadLetterExchange = new DirectExchange(deadLetterExchangeName);
 		Queue failedQueue = QueueBuilder.durable(deadLetterQueueName).build();
 		Queue notificationQueue = QueueBuilder.durable(queueName)

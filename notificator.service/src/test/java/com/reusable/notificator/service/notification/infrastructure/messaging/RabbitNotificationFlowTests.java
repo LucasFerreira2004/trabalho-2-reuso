@@ -8,15 +8,19 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.ArrayList;
-import java.util.List;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import com.reusable.notificator.service.notification.application.submission.NotificationPublicationException;
 import com.reusable.notificator.service.notification.application.submission.NotificationPublisher;
+import com.reusable.notificator.service.notification.application.submission.NotificationRequestReceipt;
+import com.reusable.notificator.service.notification.application.submission.NotificationRequestReceipt.State;
+import com.reusable.notificator.service.notification.application.submission.SubmitNotificationRequest;
 import com.reusable.notificator.service.notification.infrastructure.persistence.NotificationRepository;
+import com.reusable.notificator.service.notification.infrastructure.persistence.NotificationRequestStore;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -24,11 +28,15 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.amqp.core.AmqpAdmin;
+import org.springframework.amqp.core.MessageBuilder;
+import org.springframework.amqp.core.MessageDeliveryMode;
+import org.springframework.amqp.core.MessageProperties;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.amqp.rabbit.listener.RabbitListenerEndpointRegistry;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import tools.jackson.databind.JsonNode;
@@ -45,6 +53,9 @@ class RabbitNotificationFlowTests {
 	private static final String QUEUE = "notifications.test." + UUID.randomUUID();
 	private static final String DLQ = QUEUE + ".dlq";
 	private static final String DLX = QUEUE + ".dlx";
+	private static final String INTAKE = QUEUE + ".intake";
+	private static final String INTAKE_DLQ = INTAKE + ".dlq";
+	private static final String INTAKE_DLX = INTAKE + ".dlx";
 	private static final JsonMapper JSON = JsonMapper.builder().build();
 	private static final AtomicInteger acceptedTelegramRequests = new AtomicInteger();
 	private static HttpServer telegram;
@@ -67,8 +78,14 @@ class RabbitNotificationFlowTests {
 	@Autowired
 	private NotificationRepository repository;
 
+	@Autowired
+	private NotificationRequestStore requests;
+
+	@Autowired
+	private JdbcClient jdbc;
+
 	private final HttpClient http = HttpClient.newHttpClient();
-	private final List<UUID> createdIds = new ArrayList<>();
+	private final Set<UUID> createdRequests = new HashSet<>();
 
 	@DynamicPropertySource
 	static void configure(DynamicPropertyRegistry properties) throws IOException {
@@ -93,21 +110,32 @@ class RabbitNotificationFlowTests {
 		properties.add("notification.queue", () -> QUEUE);
 		properties.add("notification.dead-letter-queue", () -> DLQ);
 		properties.add("notification.dead-letter-exchange", () -> DLX);
+		properties.add("notification.intake.queue", () -> INTAKE);
+		properties.add("notification.intake.dead-letter-queue", () -> INTAKE_DLQ);
+		properties.add("notification.intake.dead-letter-exchange", () -> INTAKE_DLX);
 	}
 
 	@AfterEach
 	void deleteTestNotifications() {
-		repository.deleteAllById(createdIds);
-		createdIds.clear();
+		for (var requestId : createdRequests) {
+			var notificationId = requests.find(requestId).map(NotificationRequestReceipt::notificationId);
+			jdbc.sql("DELETE FROM notification_requests WHERE request_id = :id").param("id", requestId).update();
+			notificationId.ifPresent(repository::deleteById);
+		}
+		createdRequests.clear();
 	}
 
 	@AfterAll
 	void deleteTestTopology() {
 		telegram.stop(0);
+		listeners.getListenerContainer("notificationIntakeListener").stop();
 		listeners.getListenerContainer("notificationListener").stop();
 		admin.deleteQueue(QUEUE);
 		admin.deleteQueue(DLQ);
 		admin.deleteExchange(DLX);
+		admin.deleteQueue(INTAKE);
+		admin.deleteQueue(INTAKE_DLQ);
+		admin.deleteExchange(INTAKE_DLX);
 	}
 
 	@Test
@@ -124,8 +152,16 @@ class RabbitNotificationFlowTests {
 	@Test
 	void deliversTelegramAndAllowsRedeliveryWithoutRepeatingTheSend() throws Exception {
 		int previousRequests = acceptedTelegramRequests.get();
-		var id = submit(telegramRequest("-1234"));
+		var requestId = UUID.randomUUID();
+		publishIntake(requestId, telegramRequest("-1234"));
+		publishIntake(requestId, telegramRequest("-1234"));
+		var id = awaitReceipt(requestId, State.ACCEPTED).notificationId();
 		assertThat(awaitFinalStatus(id).path("status").asString()).isEqualTo("SENT");
+
+		// A conflicting message is queued behind the duplicate and confirms both were consumed.
+		publishIntake(requestId, telegramRequest("-9999"));
+		assertIntakeRejected(requestId);
+		assertThat(requests.find(requestId).orElseThrow().notificationId()).isEqualTo(id);
 
 		publisher.publish(id);
 		var unknownId = UUID.randomUUID();
@@ -156,21 +192,54 @@ class RabbitNotificationFlowTests {
 				.hasMessage("RabbitMQ could not route the notification.");
 	}
 
+	@Test
+	void tracksInvalidRequestsAndDeadLettersThemAtIntake() throws Exception {
+		var requestId = UUID.randomUUID();
+		publishIntake(requestId, Map.of("channel", "EMAIL", "source", "rabbitmq-test", "recipient", "invalid",
+				"subject", "Reminder", "message", "Test"));
+		var rejected = awaitReceipt(requestId, State.REJECTED);
+		assertThat(rejected.notificationId()).isNull();
+		assertThat(rejected.errorMessage()).contains("email address");
+		assertIntakeRejected(requestId);
+	}
+
 	private Map<String, String> telegramRequest(String chatId) {
 		return Map.of("channel", "TELEGRAM", "source", "rabbitmq-test", "recipient", chatId, "message", "Test via RabbitMQ");
 	}
 
 	private UUID submit(Map<String, String> request) throws Exception {
-		var response = http.send(HttpRequest.newBuilder(apiUri("/notifications"))
-				.timeout(Duration.ofSeconds(10)).header("Content-Type", "application/json")
-				.POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(request))).build(),
-				HttpResponse.BodyHandlers.ofString());
-		assertThat(response.statusCode()).as(response.body()).isEqualTo(202);
-		var accepted = JSON.readTree(response.body());
-		var id = UUID.fromString(accepted.path("id").asString());
-		createdIds.add(id);
-		assertThat(accepted.path("status").asString()).isEqualTo("PENDING");
-		return id;
+		var requestId = UUID.randomUUID();
+		publishIntake(requestId, request);
+		return awaitReceipt(requestId, State.ACCEPTED).notificationId();
+	}
+
+	private void publishIntake(UUID requestId, Map<String, String> request) {
+		createdRequests.add(requestId);
+		var payload = new NotificationIntakeMessage(requestId, JSON.convertValue(request, SubmitNotificationRequest.class));
+		rabbit.send(INTAKE, MessageBuilder.withBody(JSON.writeValueAsBytes(payload))
+				.setContentType(MessageProperties.CONTENT_TYPE_JSON).setDeliveryMode(MessageDeliveryMode.PERSISTENT).build());
+	}
+
+	private NotificationRequestReceipt awaitReceipt(UUID requestId, State state) throws Exception {
+		long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+		do {
+			var receipt = requests.find(requestId).orElse(null);
+			if (receipt != null && receipt.requestStatus() == state) {
+				return receipt;
+			}
+			Thread.sleep(100);
+		} while (System.nanoTime() < deadline);
+		throw new AssertionError("Request did not reach " + state + ": " + requests.find(requestId));
+	}
+
+	private void assertIntakeRejected(UUID requestId) {
+		var message = rabbit.receive(INTAKE_DLQ, 5000);
+		assertThat(message).isNotNull();
+		assertThat(JSON.readValue(message.getBody(), NotificationIntakeMessage.class).requestId()).isEqualTo(requestId);
+		assertThat(message.getMessageProperties().getXDeathHeader()).singleElement().satisfies(death -> {
+			assertThat(death.get("queue")).hasToString(INTAKE);
+			assertThat(death.get("reason")).hasToString("rejected");
+		});
 	}
 
 	private JsonNode awaitFinalStatus(UUID id) throws Exception {
