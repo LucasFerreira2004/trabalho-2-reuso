@@ -8,9 +8,12 @@ import com.reusable.notificator.service.notification.application.submission.Noti
 import com.reusable.notificator.service.notification.application.submission.SubmitNotificationRequest;
 import com.reusable.notificator.service.notification.model.Channel;
 import com.reusable.notificator.service.notification.model.NotificationContent;
+import com.reusable.notificator.service.notification.model.Status;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -52,6 +55,15 @@ class NotificationRequestStoreTests {
 	}
 
 	@Test
+	void concurrentlyRegisteringTheSameRequestReturnsOneReceipt() {
+		var request = request("Reminder");
+		var first = CompletableFuture.supplyAsync(() -> requests.register(requestId, request));
+		var second = CompletableFuture.supplyAsync(() -> requests.register(requestId, request));
+
+		assertThat(first.join()).isEqualTo(second.join());
+	}
+
+	@Test
 	void concurrentPreparationsShareOneNotificationAndLateConfirmDoesNotRegressState() {
 		requests.register(requestId, request("Reminder"));
 		requests.markQueued(requestId);
@@ -67,12 +79,35 @@ class NotificationRequestStoreTests {
 		assertThat(requests.find(requestId).orElseThrow().requestStatus()).isEqualTo(State.ACCEPTED);
 	}
 
+	@ParameterizedTest
+	@CsvSource({ "false, true, FAILED, PENDING", "true, false, ACCEPTED, PROCESSING" })
+	void onlyMarksAnUnconfirmedRequestFailedBeforeDeliveryStarts(boolean started, boolean marked,
+			State requestStatus, Status deliveryStatus) {
+		requests.register(requestId, request("Reminder"));
+		requests.markQueued(requestId);
+		notificationId = requests.prepareNotification(requestId, this::notification).orElseThrow();
+		if (started) {
+			assertThat(notifications.claim(notificationId, 0)).isEqualTo(1);
+		}
+
+		var reason = "Publication unconfirmed.";
+		assertThat(requests.markFailed(requestId, reason)).isEqualTo(marked);
+		var receipt = requests.find(requestId).orElseThrow();
+		assertThat(receipt.requestStatus()).isEqualTo(requestStatus);
+		assertThat(receipt.deliveryStatus()).isEqualTo(deliveryStatus);
+		assertThat(receipt.errorMessage()).isEqualTo(marked ? reason : null);
+	}
+
 	private UUID prepare(AtomicInteger saves) {
 		return requests.prepareNotification(requestId, () -> {
 			saves.incrementAndGet();
-			return new Notification("store-test", Channel.EMAIL,
-					new NotificationContent("reader@example.com", "Reminder", "Test"));
+			return notification();
 		}).orElseThrow();
+	}
+
+	private Notification notification() {
+		return new Notification("store-test", Channel.EMAIL,
+				new NotificationContent("reader@example.com", "Reminder", "Test"));
 	}
 
 	private SubmitNotificationRequest request(String message) {

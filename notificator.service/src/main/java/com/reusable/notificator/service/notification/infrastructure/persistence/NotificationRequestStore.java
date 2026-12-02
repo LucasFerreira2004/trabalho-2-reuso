@@ -2,7 +2,6 @@ package com.reusable.notificator.service.notification.infrastructure.persistence
 
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.time.OffsetDateTime;
 import java.util.HexFormat;
 import java.util.Optional;
 import java.util.UUID;
@@ -12,113 +11,82 @@ import com.reusable.notificator.service.notification.application.submission.Noti
 import com.reusable.notificator.service.notification.application.submission.NotificationRequestReceipt.State;
 import com.reusable.notificator.service.notification.application.submission.SubmitNotificationRequest;
 import com.reusable.notificator.service.notification.model.Status;
-import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.dao.EmptyResultDataAccessException;
 import org.springframework.stereotype.Repository;
-import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.json.JsonMapper;
 
 @Repository
 public class NotificationRequestStore {
 
-	private final JdbcClient jdbc;
+	private final NotificationRequestRepository requests;
 	private final NotificationRepository notifications;
-	private final TransactionTemplate transaction;
 	private final JsonMapper json;
 
-	NotificationRequestStore(JdbcClient jdbc, NotificationRepository notifications,
-			PlatformTransactionManager transactions, JsonMapper json) {
-		this.jdbc = jdbc;
+	NotificationRequestStore(NotificationRequestRepository requests, NotificationRepository notifications, JsonMapper json) {
+		this.requests = requests;
 		this.notifications = notifications;
-		this.transaction = new TransactionTemplate(transactions);
 		this.json = json;
 	}
 
+	@Transactional
 	public NotificationRequestReceipt register(UUID requestId, SubmitNotificationRequest request) {
 		var hash = fingerprint(request);
-		jdbc.sql("""
-				INSERT INTO notification_requests (request_id, payload_hash, request_status)
-				VALUES (:id, :hash, 'RECEIVED') ON CONFLICT (request_id) DO NOTHING
-				""").param("id", requestId).param("hash", hash).update();
-		var registered = findRegistered(requestId).orElseThrow();
-		if (!registered.hash().equals(hash)) {
+		requests.insertIfAbsent(requestId, hash);
+		var registered = requests.findWithNotification(requestId).orElseThrow();
+		if (!registered.getPayloadHash().equals(hash)) {
 			throw new RequestConflict();
 		}
-		return registered.receipt();
+		return receipt(registered);
 	}
 
 	public Optional<NotificationRequestReceipt> find(UUID requestId) {
-		return findRegistered(requestId).map(RegisteredRequest::receipt);
+		return requests.findWithNotification(requestId).map(this::receipt);
 	}
 
 	public void markQueued(UUID requestId) {
-		jdbc.sql("""
-				UPDATE notification_requests SET request_status = 'QUEUED'
-				WHERE request_id = :id AND request_status = 'RECEIVED'
-				""").param("id", requestId).update();
+		requests.markQueued(requestId);
 	}
 
+	@Transactional
 	public Optional<UUID> prepareNotification(UUID requestId, Supplier<Notification> create) {
-		return transaction.execute(ignored -> {
-			var request = jdbc.sql("""
-					SELECT notification_id, request_status FROM notification_requests WHERE request_id = :id FOR UPDATE
-					""").param("id", requestId).query((row, number) -> new Submission(
-					row.getObject("notification_id", UUID.class), State.valueOf(row.getString("request_status"))))
-					.single();
-			if (request.state() != State.QUEUED) {
-				return Optional.empty();
-			}
-			if (request.notificationId() != null) {
-				return Optional.of(request.notificationId());
-			}
-			var notificationId = notifications.saveAndFlush(create.get()).getId();
-			jdbc.sql("UPDATE notification_requests SET notification_id = :notification WHERE request_id = :id")
-					.param("notification", notificationId).param("id", requestId).update();
-			return Optional.of(notificationId);
-		});
+		var request = requests.findForUpdate(requestId).orElseThrow(() -> new EmptyResultDataAccessException(1));
+		if (request.getRequestStatus() != State.QUEUED) {
+			return Optional.empty();
+		}
+		var notification = request.getNotification();
+		if (notification == null) {
+			notification = notifications.saveAndFlush(create.get());
+			request.attachNotification(notification);
+		}
+		return Optional.of(notification.getId());
 	}
 
 	public void markAccepted(UUID requestId) {
-		jdbc.sql("""
-				UPDATE notification_requests SET request_status = 'ACCEPTED', error_message = NULL
-				WHERE request_id = :id AND request_status IN ('QUEUED', 'FAILED')
-				""").param("id", requestId).update();
+		requests.markAccepted(requestId);
 	}
 
 	public boolean markRejected(UUID requestId, String reason) {
-		return jdbc.sql("""
-				UPDATE notification_requests SET request_status = 'REJECTED', error_message = :reason
-				WHERE request_id = :id AND request_status = 'QUEUED' AND notification_id IS NULL
-				""").param("id", requestId).param("reason", reason).update() == 1;
+		return requests.markRejected(requestId, reason) == 1;
 	}
 
 	public boolean markFailed(UUID requestId, String reason) {
-		return jdbc.sql("""
-				UPDATE notification_requests SET request_status = 'FAILED', error_message = :reason
-				WHERE request_id = :id AND request_status IN ('RECEIVED', 'QUEUED')
-				AND (
-				    notification_id IS NULL OR EXISTS (
-				        SELECT 1 FROM notifications WHERE id = notification_id AND status = 'PENDING'
-				    )
-				)
-				""").param("id", requestId).param("reason", reason).update() == 1;
+		return requests.markFailed(requestId, reason) == 1;
 	}
 
-	private Optional<RegisteredRequest> findRegistered(UUID requestId) {
-		return jdbc.sql("""
-				SELECT r.payload_hash, r.notification_id, r.created_at, n.status AS delivery_status, n.attempts,
-				       CASE WHEN n.status <> 'PENDING' THEN 'ACCEPTED' ELSE r.request_status END AS request_status,
-				       CASE WHEN n.status <> 'PENDING' THEN n.error_message ELSE r.error_message END AS error_message
-				FROM notification_requests r LEFT JOIN notifications n ON n.id = r.notification_id
-				WHERE r.request_id = :id
-				""").param("id", requestId).query((row, number) -> {
-			var delivery = row.getString("delivery_status");
-			var receipt = new NotificationRequestReceipt(requestId, State.valueOf(row.getString("request_status")),
-					row.getObject("notification_id", UUID.class), delivery == null ? null : Status.valueOf(delivery),
-					row.getObject("attempts", Integer.class), row.getString("error_message"),
-					row.getObject("created_at", OffsetDateTime.class).toInstant());
-			return new RegisteredRequest(row.getString("payload_hash"), receipt);
-		}).optional();
+	private NotificationRequestReceipt receipt(NotificationRequest request) {
+		var notification = request.getNotification();
+		if (notification == null) {
+			return new NotificationRequestReceipt(request.getRequestId(), request.getRequestStatus(), null, null,
+					null, request.getErrorMessage(), request.getCreatedAt());
+		}
+
+		var deliveryStatus = notification.getStatus();
+		boolean deliveryStarted = deliveryStatus != Status.PENDING;
+		return new NotificationRequestReceipt(request.getRequestId(),
+				deliveryStarted ? State.ACCEPTED : request.getRequestStatus(), notification.getId(),
+				deliveryStatus, notification.getAttempts(),
+				deliveryStarted ? notification.getErrorMessage() : request.getErrorMessage(), request.getCreatedAt());
 	}
 
 	private String fingerprint(SubmitNotificationRequest request) {
@@ -134,11 +102,5 @@ public class NotificationRequestStore {
 		RequestConflict() {
 			super("This request ID is already associated with a different notification.");
 		}
-	}
-
-	private record RegisteredRequest(String hash, NotificationRequestReceipt receipt) {
-	}
-
-	private record Submission(UUID notificationId, State state) {
 	}
 }
