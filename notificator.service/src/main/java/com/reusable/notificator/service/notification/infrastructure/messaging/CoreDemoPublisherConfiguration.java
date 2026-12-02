@@ -15,7 +15,7 @@ import org.springframework.core.task.TaskRejectedException;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 
 @Configuration(proxyBeanMethods = false)
-@Profile("core-demo")
+@Profile("core-demo & !gateway")
 class CoreDemoPublisherConfiguration {
 
 	private static final Logger logger = LoggerFactory.getLogger(CoreDemoPublisherConfiguration.class);

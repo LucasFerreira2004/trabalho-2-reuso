@@ -8,7 +8,7 @@ import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
 
 @Component
-@Profile("!core-demo")
+@Profile("!core-demo & !gateway")
 class RabbitNotificationPublisher implements NotificationPublisher {
 
 	private final ConfirmedRabbitPublisher publisher;

@@ -16,6 +16,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.amqp.AmqpRejectAndDontRequeueException;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
+import org.springframework.context.annotation.Profile;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.TransactionException;
@@ -25,6 +26,7 @@ import tools.jackson.databind.ObjectReader;
 import tools.jackson.databind.json.JsonMapper;
 
 @Component
+@Profile("!gateway")
 class NotificationIntakeListener {
 
 	private static final Logger logger = LoggerFactory.getLogger(NotificationIntakeListener.class);
@@ -46,7 +48,8 @@ class NotificationIntakeListener {
 		this.reader = json.readerFor(NotificationIntakeMessage.class).with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 	}
 
-	@RabbitListener(id = "notificationIntakeListener", queues = "${notification.intake.queue}")
+	@RabbitListener(id = "notificationIntakeListener", queues = "${notification.intake.queue}",
+			messageConverter = "intakeMessageConverter")
 	public void receive(Message message) {
 		var intake = decode(message);
 		try {
